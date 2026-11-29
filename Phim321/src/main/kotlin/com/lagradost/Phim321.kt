@@ -17,6 +17,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.concurrent.Callable
@@ -34,10 +35,10 @@ class Phim321Plugin : Plugin() {
 
 /**
  * Plugin 321Phim cho CloudStream 4.5.2
- * - Catalog: TMDB v3 hỗ trợ Tiếng Việt (vi-VN), tự động chuyển sang api.tmdb.org khi api.themoviedb.org bị chặn.
- * - Nguồn phát: 321movies playlist API (giải mã XOR và kiểm tra song song các luồng HLS).
- * - Phụ đề: Trích xuất phụ đề sạch từ playlist nguồn + tải từ OpenSubtitles & SubDL.
- * - Copy log: Tự động sao chép log khi không tìm thấy nguồn.
+ * - Catalog: TMDB v3 vi-VN
+ * - Nguồn phát: 321movies playlist API (XOR decode + probe song song HLS)
+ * - Phụ đề: playlist + OpenSubtitles (REST + Stremio) + SubDL
+ * - Copy log: tự động khi fail
  */
 class Phim321Provider : MainAPI() {
     override var mainUrl = "https://321movies.xyz"
@@ -58,13 +59,7 @@ class Phim321Provider : MainAPI() {
     private val maxStreams = 20
 
     // --- API Keys cho phụ đề ---
-    private val openSubtitlesApiKey = "YOUR_OPENSUBTITLES_API_KEY"
-    private val openSubtitlesUsername = "YOUR_OS_USERNAME"
-    private val openSubtitlesPassword = "YOUR_OS_PASSWORD"
-    private val subDLAPIKey = "YOUR_SUBDL_API_KEY"
-
-    // Cache token OpenSubtitles
-    private var osToken: String? = null
+    private val subDLAPIKey = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
 
     override val mainPage = mainPageOf(
         "/trending/movie/day" to "Phim Lẻ Thịnh Hành Hôm Nay",
@@ -76,7 +71,7 @@ class Phim321Provider : MainAPI() {
         "/movie/upcoming" to "Phim Chiếu Rạp Sắp Tới"
     )
 
-    // ---------------------------------------------------------------- TMDB & DNS Anti-Block
+    // ---------------------------------------------------------------- TMDB
     private val tmdbHosts = listOf("https://api.tmdb.org/3", "https://api.themoviedb.org/3")
     private var tmdbPrefer = 0
     private val tmdbLog = StringBuilder()
@@ -304,9 +299,16 @@ class Phim321Provider : MainAPI() {
     private fun siteHeaders(extra: Map<String, String> = emptyMap()): Map<String, String> =
         mapOf("User-Agent" to ua, "Referer" to "$mainUrl/", "Origin" to mainUrl) + extra
 
+    /**
+     * Hợp nhất header an toàn. Đảm bảo các header quan trọng (Origin/Referer/UA)
+     * không bị ghi đè bởi giá trị rỗng. Dùng khi tạo ExtractorLink.
+     */
     private fun mergeHeaders(vararg maps: Map<String, String>?): Map<String, String> {
         val out = mutableMapOf<String, String>()
         maps.filterNotNull().forEach { out.putAll(it) }
+        if (out["Referer"].isNullOrBlank()) out["Referer"] = "$mainUrl/"
+        if (out["Origin"].isNullOrBlank()) out["Origin"] = mainUrl
+        if (out["User-Agent"].isNullOrBlank()) out["User-Agent"] = ua
         return out
     }
 
@@ -409,14 +411,19 @@ class Phim321Provider : MainAPI() {
         return Verdict("ok", true, headers = headers, note = "playlist OK")
     }
 
+    /**
+     * Trích xuất header từ URL proxy dạng ...?headers=<urlencoded JSON>.
+     * Luôn thêm Referer/Origin/User-Agent mặc định nếu proxy không cung cấp.
+     */
     private fun embeddedHeaders(url: String): Map<String, String>? = runCatching {
         val raw = Regex("[?&]headers=([^&]+)").find(url)?.groupValues?.get(1)
             ?: return@runCatching null
-        val j = JSONObject(java.net.URLDecoder.decode(raw, "UTF-8"))
+        val decoded = java.net.URLDecoder.decode(raw, "UTF-8")
+        val j = JSONObject(decoded)
         val m = HashMap<String, String>()
         m["User-Agent"] = ua
-        j.optString("Referer", "").takeIf { it.isNotBlank() }?.let { m["Referer"] = it }
-        j.optString("Origin", "").takeIf { it.isNotBlank() }?.let { m["Origin"] = it }
+        m["Referer"] = j.optString("Referer", "").ifBlank { "$mainUrl/" }
+        m["Origin"] = j.optString("Origin", "").ifBlank { mainUrl }
         m
     }.getOrNull()
 
@@ -477,16 +484,20 @@ class Phim321Provider : MainAPI() {
             return null
         }
 
+        // 1. Ưu tiên header được nhúng trong URL proxy (piracya.workers.dev)
         embeddedHeaders(url)?.let { emb ->
             attempt("emb", url, emb, false)?.let { return it }
         }
 
+        // 2. Header mặc định của site
         attempt("site", url, setA, false)?.let { return it }
 
+        // 3. Làm sạch header rác trong proxy URL
         cleanProxyUrl(url)?.let { cu ->
             attempt("sạch", cu, setA, true)?.let { return it }
         }
 
+        // 4. Thử URL gốc bên trong proxy với nhiều biến thể Referer/Origin
         val emb = embeddedHeaders(url)
         var inner = innerUrl(url)
         var depth = 0
@@ -494,20 +505,30 @@ class Phim321Provider : MainAPI() {
             if (emb != null) {
                 attempt("gốc$depth", inner, emb, true)?.let { return it }
             } else {
-                for (e in extra) {
-                    attempt("gốc$depth+ref", inner, e, true)?.let { return it }
+                val origin = runCatching {
+                    URI(inner).let { "${it.scheme}://${it.host}" }
+                }.getOrDefault(mainUrl)
+                val variants = listOf(
+                    mapOf("Referer" to "$mainUrl/", "Origin" to mainUrl, "User-Agent" to ua),
+                    mapOf("Referer" to inner, "Origin" to origin, "User-Agent" to ua),
+                    mapOf("Referer" to origin, "Origin" to origin, "User-Agent" to ua)
+                )
+                for (e in variants) {
+                    attempt("gốc$depth+variant", inner, e, true)?.let { return it }
                 }
             }
             inner = innerUrl(inner)
             depth++
         }
 
+        // 5. Thử header từ các cand khác (cross-referer)
         if (!isProxy(url) && emb == null) {
             for (e in extra) {
                 attempt("ref=" + (e["Referer"] ?: ""), url, e, false)?.let { return it }
             }
         }
 
+        // 6. Header tối giản (chỉ UA)
         attempt("trống", url, setB, false)?.let { return it }
 
         val f = first ?: return Verdict("unknown", false, note = "no verdict")
@@ -572,7 +593,7 @@ class Phim321Provider : MainAPI() {
             // Lấy playlist chính từ 321movies
             val payload = playerPlaylist(ref, log)
 
-            // Trích xuất subtitle hợp lệ từ playlist
+            // Trích xuất subtitle có sẵn trong playlist
             val tracks = payload?.optJSONArray("tracks")
             if (tracks != null) {
                 for (ti in 0 until tracks.length()) {
@@ -585,10 +606,10 @@ class Phim321Provider : MainAPI() {
                 }
             }
 
-            // Tải phụ đề từ nguồn bên ngoài
+            // Tải phụ đề từ nguồn ngoài (OpenSubtitles + SubDL)
             val tmdbId = ref.id
-            fetchSubtitlesFromOpenSubtitles(tmdbId = tmdbId, callback = subtitleCallback)
-            fetchSubtitlesFromSubDL(tmdbId = tmdbId, callback = subtitleCallback)
+            runCatching { fetchSubtitlesFromOpenSubtitles(tmdbId, subtitleCallback) }
+            runCatching { fetchSubtitlesFromSubDL(tmdbId, subtitleCallback) }
 
             // Giải mã và loại trùng
             val seen = HashSet<String>()
@@ -667,6 +688,7 @@ class Phim321Provider : MainAPI() {
                     val isM3u8 = if (v.state == "ok") v.m3u8
                                  else c.declared.equals("hls", true)
 
+                    // Hợp nhất header từ 3 nguồn
                     val finalHeaders = mergeHeaders(
                         headers,
                         v.headers,
@@ -703,129 +725,142 @@ class Phim321Provider : MainAPI() {
         }
     }
 
-    // ------------------------------------------------------- Subtitle Fetching
-
-    /**
-     * Lấy token đăng nhập OpenSubtitles (endpoint /download yêu cầu token,
-     * ngoài Api-Key). Token được cache trong biến osToken.
-     */
-    private suspend fun ensureOpenSubtitlesToken(): String? {
-        osToken?.let { if (it.isNotBlank()) return it }
-        if (openSubtitlesApiKey == "YOUR_OPENSUBTITLES_API_KEY" ||
-            openSubtitlesUsername == "YOUR_OS_USERNAME" ||
-            openSubtitlesPassword == "YOUR_OS_PASSWORD"
-        ) return null
-
-        return runCatching {
-            val body = JSONObject()
-                .put("username", openSubtitlesUsername)
-                .put("password", openSubtitlesPassword)
-                .toString()
-            val resp = app.post(
-                "https://api.opensubtitles.com/api/v1/login",
-                headers = mapOf(
-                    "Api-Key" to openSubtitlesApiKey,
-                    "Accept" to "application/json",
-                    "User-Agent" to "CloudstreamPhim321 v2"
-                ),
-                requestBody = body.toRequestBody("application/json".toMediaType())
-            ).text
-            val token = JSONObject(resp).optString("token", "").takeIf { it.isNotBlank() }
-            osToken = token
-            token
-        }.getOrNull()
+    // ------------------------------------------------------- Phụ đề
+    private fun appendSubExtFragment(url: String, hint: String = "srt"): String {
+        val lower = url.lowercase()
+        if (lower.contains(".srt") || lower.contains(".vtt") ||
+            lower.contains(".ass") || lower.contains(".ssa")) return url
+        val ext = when (hint.lowercase()) {
+            "vtt", "webvtt" -> "vtt"
+            "ass" -> "ass"
+            "ssa" -> "ssa"
+            else -> "srt"
+        }
+        return "$url#file.$ext"
     }
 
+    /**
+     * OpenSubtitles qua API REST cũ (không cần key, dùng rest.opensubtitles.org).
+     * Trả về link trực tiếp, không cần login.
+     */
     private suspend fun fetchSubtitlesFromOpenSubtitles(
-        tmdbId: String?,
-        imdbId: String? = null,
+        tmdbId: String,
         callback: (SubtitleFile) -> Unit
     ) {
-        if (openSubtitlesApiKey == "YOUR_OPENSUBTITLES_API_KEY") return
-        val query = when {
-            imdbId != null -> "imdb_id=$imdbId"
-            tmdbId != null -> "tmdb_id=$tmdbId"
-            else -> return
-        }
-        val listUrl = "https://api.opensubtitles.com/api/v1/subtitles?$query&languages=vi,en"
+        // Bước 1: Lấy IMDb ID từ TMDB
+        val imdbId = runCatching {
+            val details = tmdbGet("/movie/$tmdbId/external_ids", "en-US")
+                ?: tmdbGet("/tv/$tmdbId/external_ids", "en-US")
+            details?.optString("imdb_id", "")
+        }.getOrNull().orEmpty()
+        if (imdbId.isBlank() || !imdbId.startsWith("tt")) return
+        val cleanId = imdbId.removePrefix("tt").trimStart('0')
+        if (cleanId.isBlank()) return
+
         val headers = mapOf(
-            "Api-Key" to openSubtitlesApiKey,
-            "Accept" to "application/json",
-            "User-Agent" to "CloudstreamPhim321 v2"
+            "User-Agent" to "trailers.to-UA",
+            "X-User-Agent" to "trailers.to-UA"
         )
+        // Vie + Eng
+        for ((langCode, fallback) in listOf("vie" to "Tiếng Việt", "eng" to "English")) {
+            runCatching {
+                val url = "https://rest.opensubtitles.org/search/imdbid-$cleanId/sublanguageid-$langCode"
+                val text = app.get(url, headers = headers, timeout = 8L).text.trim()
+                if (!text.startsWith("[")) return@runCatching
+                val arr = JSONArray(text)
+                val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                    .sortedBy {
+                        if (it.optString("SubFormat", "").lowercase() in listOf("srt", "vtt")) 0 else 1
+                    }
+                for (item in items.take(4)) {
+                    val raw = item.optString("SubDownloadLink", "").trim()
+                    if (!raw.startsWith("http")) continue
+                    val direct = raw
+                        .replace("/filead/", "/subencoding-utf8/filead/")
+                        .replace("/file/", "/subencoding-utf8/file/")
+                        .removeSuffix(".gz")
+                    val label = "${item.optString("LanguageName", fallback)} • OpenSubtitles"
+                    callback(SubtitleFile(label, appendSubExtFragment(direct, item.optString("SubFormat", "srt"))))
+                }
+            }
+        }
+
+        // Bổ sung qua Stremio addon (nhiều nguồn hơn)
         runCatching {
-            val response = app.get(listUrl, headers = headers).text
-            val data = JSONObject(response).optJSONArray("data") ?: return
-            if (data.length() == 0) return
-            val token = ensureOpenSubtitlesToken() ?: return
-            val dlHeaders = headers + mapOf(
-                "Authorization" to "Bearer $token",
-                "Content-Type" to "application/json"
-            )
-            for (i in 0 until data.length()) {
-                val attributes = data.optJSONObject(i)?.optJSONObject("attributes")
-                    ?: continue
-                val files = attributes.optJSONArray("files") ?: continue
-                val lang = attributes.optString("language", "en")
-                for (j in 0 until files.length()) {
-                    val fileId = files.optJSONObject(j)?.optInt("file_id", 0) ?: 0
-                    if (fileId == 0) continue
-                    val dlBody = JSONObject().put("file_id", fileId).toString()
-                    val dlResp = runCatching {
-                        app.post(
-                            "https://api.opensubtitles.com/api/v1/download",
-                            headers = dlHeaders,
-                            requestBody = dlBody.toRequestBody("application/json".toMediaType())
-                        ).text
-                    }.getOrNull() ?: continue
-                    val link = runCatching {
-                        JSONObject(dlResp).optString("link", "")
-                    }.getOrDefault("")
-                    if (link.startsWith("http")) {
-                        callback(
-                            SubtitleFile(
-                                if (lang == "vi") "Tiếng Việt (OpenSub)" else "English (OpenSub)",
-                                link
-                            )
-                        )
+            val url = "https://opensubtitles-v3.strem.io/subtitles/movie/$imdbId.json"
+            val text = app.get(url, headers = mapOf("User-Agent" to ua), timeout = 8L).text.trim()
+            if (!text.startsWith("{")) return@runCatching
+            val arr = JSONObject(text).optJSONArray("subtitles") ?: return@runCatching
+            var vi = 0
+            var en = 0
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val subUrl = item.optString("url", "").trim()
+                if (!subUrl.startsWith("http")) continue
+                val lang = item.optString("lang", "").lowercase()
+                when {
+                    lang == "vie" || lang == "vi" -> {
+                        if (vi >= 3) continue
+                        vi++
+                        callback(SubtitleFile("Tiếng Việt • OpenSub-V3", appendSubExtFragment(subUrl)))
+                    }
+                    lang == "eng" || lang == "en" -> {
+                        if (en >= 3) continue
+                        en++
+                        callback(SubtitleFile("English • OpenSub-V3", appendSubExtFragment(subUrl)))
                     }
                 }
             }
         }
     }
 
+    /**
+     * SubDL. Trả về link trực tiếp (dạng .zip nhưng CloudStream tự giải nén).
+     * Nếu API key rỗng, bỏ qua.
+     */
     private suspend fun fetchSubtitlesFromSubDL(
-        tmdbId: String?,
-        imdbId: String? = null,
+        tmdbId: String,
         callback: (SubtitleFile) -> Unit
     ) {
-        if (subDLAPIKey == "YOUR_SUBDL_API_KEY") return
-        val query = when {
-            imdbId != null -> "imdb_id=$imdbId"
-            tmdbId != null -> "tmdb_id=$tmdbId"
-            else -> return
-        }
-        val url = "https://api.subdl.com/api/v1/subtitles" +
-            "?api_key=$subDLAPIKey&$query&languages=vi,en"
-        runCatching {
-            val response = app.get(url).text
-            val subtitles = JSONObject(response).optJSONArray("subtitles") ?: return
-            for (i in 0 until subtitles.length()) {
-                val sub = subtitles.optJSONObject(i) ?: continue
-                val lang = sub.optString("language", "en")
-                val subUrl = sub.optString("url", "")
-                if (subUrl.startsWith("http")) {
-                    callback(
-                        SubtitleFile(
-                            if (lang == "vi") "Tiếng Việt (SubDL)" else "English (SubDL)",
-                            subUrl
-                        )
-                    )
+        if (subDLAPIKey.isBlank()) return
+        val encodedKey = URLEncoder.encode(subDLAPIKey, "UTF-8")
+        for (type in listOf("movie", "tv")) {
+            runCatching {
+                val url = "https://api.subdl.com/api/v1/subtitles" +
+                    "?api_key=$encodedKey&tmdb_id=$tmdbId&type=$type&languages=VI,EN"
+                val resp = app.get(
+                    url,
+                    headers = mapOf("User-Agent" to ua, "Accept" to "application/json"),
+                    timeout = 10L
+                )
+                if (resp.code !in 200..299) return@runCatching
+                val json = JSONObject(resp.text)
+                if (!json.optBoolean("status", false)) return@runCatching
+                val arr = json.optJSONArray("subtitles") ?: return@runCatching
+                for (i in 0 until minOf(arr.length(), 10)) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val lang = item.optString("language", "").lowercase()
+                    val rawPath = item.optString("url", "").trim()
+                    if (rawPath.isBlank()) continue
+                    val zipUrl = when {
+                        rawPath.startsWith("http", true) -> rawPath
+                        rawPath.startsWith("/") -> "https://dl.subdl.com$rawPath"
+                        else -> "https://dl.subdl.com/$rawPath"
+                    }
+                    val label = when {
+                        lang.contains("vietnam") || lang == "vi" || lang == "vie" ->
+                            "Tiếng Việt • SubDL"
+                        lang.contains("english") || lang == "en" || lang == "eng" ->
+                            "English • SubDL"
+                        else -> continue
+                    }
+                    callback(SubtitleFile(label, zipUrl))
                 }
             }
         }
     }
 
+    // ------------------------------------------------------- Clipboard
     private fun copyLog(text: String) {
         runCatching {
             val act = com.lagradost.cloudstream3.CommonActivity.activity ?: return
