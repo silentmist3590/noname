@@ -710,6 +710,8 @@ class Phim321Provider : MainAPI() {
                 val verdicts = probeAll(cands, siteHeaders())
                 val ok = mutableListOf<Pair<Cand, Verdict>>()
                 val unknown = mutableListOf<Pair<Cand, Verdict>>()
+                val probeClient = app.baseClient.newBuilder()
+                    .callTimeout(10, TimeUnit.SECONDS).followRedirects(true).build()
 
                 cands.forEachIndexed { i, c ->
                     val v = verdicts[i]
@@ -724,9 +726,7 @@ class Phim321Provider : MainAPI() {
                 if (ok.isEmpty()) {
                     log.append("\n── PHASE 2: WebView Cookie ──\n")
                     val triedHosts = mutableSetOf<String>()
-                    val probeClient = app.baseClient.newBuilder()
-                        .callTimeout(10, TimeUnit.SECONDS).followRedirects(true).build()
-
+                    
                     for (c in cands) {
                         val targetUrl = innerUrl(c.url) ?: c.url
                         val host = runCatching { URI(targetUrl).host }.getOrNull() ?: continue
