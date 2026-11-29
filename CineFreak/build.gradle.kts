@@ -1,4 +1,4 @@
-version = 18
+version = 19
 
 cloudstream {
     description = "CineFreak catalog provider for CloudStream: homepage, search and detail pages"
