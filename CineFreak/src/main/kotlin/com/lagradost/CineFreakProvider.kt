@@ -34,14 +34,14 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
 
 /**
- * CineFreak v11
+ * CineFreak v12
  *
- * Từ 11/10/2026 trang chi tiết KHÔNG còn chứa link cinecloud. Trình phát của web gọi
- *   POST wp-json/cf/v1/pl/<khóa>   {op=play, ep=m | e<mùa>_<tập>, ts=<Turnstile>}
- * -> {state:"ready", url:"<địa chỉ vidzer có ticket>"}  (hoặc uploading / failed ...)
- * Cần mã Turnstile, nên plugin chạy đúng đoạn JS đó trong WebView rồi lấy kết quả.
- *
- * Mọi lỗi đều được ghi vào "log" và tự copy vào clipboard để gửi lại.
+ * Sửa từ v11:
+ *   - searchSiteApi: request thực tế của trình duyệt chỉ là GET
+ *     "search-api.php?q=...&pg=..." với header Referer = fast-search/?q=...
+ *     KHÔNG cần POST lấy key (X-CF-ST). Hàm cũ POST trước → thất bại → key rỗng →
+ *     GET với X-CF-ST:"" bị reject → search trả rỗng.
+ *   - Giữ nguyên toàn bộ logic load / loadLinks / phụ đề / Vidzer / WebView.
  */
 class CineFreakProvider : MainAPI() {
     override var mainUrl = "https://cinefreak.ch"
@@ -64,11 +64,9 @@ class CineFreakProvider : MainAPI() {
     private val mapper = jacksonObjectMapper()
     private val indexApi = "https://search.yagaverse.net/api/search"
     private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    private val version = 17
+    private val version = 18
     private val defaultTsKey = "0x4AAAAAAFUUpvP7IaTI_12V"
 
-    // Nguồn định danh để tra cứu phụ đề (được chuyển từ Vidup).
-    // Dùng IMDb ID có sẵn trong HTML trước; chỉ gọi TMDB khi trang không cung cấp IMDb ID.
     private val tmdbHosts = listOf(
         "https://tmdb-proxy.silentmist3590.workers.dev/3",
         "https://api.tmdb.org/3",
@@ -82,15 +80,14 @@ class CineFreakProvider : MainAPI() {
     )
     private val tmdbBearerToken =
         "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJiYmYxODFkOTRiMzk2MTg1ZDBhYmQ5NzA5M2ZkNDhlMCIsIm5iZiI6MTY5MjUzNzk2MS45MTgwMDAyLCJzdWIiOiI2NGUyMTQ2OTM3MTA5NzAxMWM1NDk3YjgiLCJzY29wZXMiOlsiYXBpX3JlYWQiXSwidmVyc2lvbiI6MX0.t4GsujVl9LceOrnPmx-WDdncTSAx60QBLAoaiuTCvXI"
- 
-    // API key mặc định được chuyển từ Vidup; thay giá trị này nếu bạn dùng key SubDL riêng.
+
     private val defaultSubdlApiKey = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
 
     // ───────────────────────── log + clipboard ─────────────────────────
 
     private var lastCopy = 0L
     @Volatile private var probeFailed = false
-    private val copyLogOnSuccess = true // đặt false khi đã ổn định
+    private val copyLogOnSuccess = true
 
     private inner class Dbg(private val tag: String) {
         private val sb = StringBuilder()
@@ -107,7 +104,6 @@ class CineFreakProvider : MainAPI() {
             Log.e("CineFreak", msg, e)
         }
 
-        /** Copy toàn bộ log vào clipboard (tối đa 1 lần / 3 giây). */
         fun copy(reason: String) {
             val now = System.currentTimeMillis()
             if (now - lastCopy < 3000) return
@@ -124,11 +120,9 @@ class CineFreakProvider : MainAPI() {
                         val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("CineFreak log", text))
                         Toast.makeText(act, "CineFreak: đã copy log lỗi ($reason)", Toast.LENGTH_LONG).show()
-                    } catch (_: Throwable) {
-                    }
+                    } catch (_: Throwable) {}
                 }
-            } catch (_: Throwable) {
-            }
+            } catch (_: Throwable) {}
         }
     }
 
@@ -170,7 +164,12 @@ class CineFreakProvider : MainAPI() {
 
     private data class SearchKeyJson(val k: String? = null)
     private data class SearchJson(val results: List<SearchItem> = emptyList())
-    private data class SearchItem(val t: String? = null, val l: String? = null, val i: String? = null, val c: String? = null)
+    private data class SearchItem(
+        val t: String? = null,
+        val l: String? = null,
+        val i: String? = null,
+        val c: String? = null
+    )
     private data class IndexJson(val hits: List<IndexHit> = emptyList())
     private data class IndexHit(val document: IndexDocument? = null)
     private data class IndexDocument(
@@ -210,28 +209,8 @@ class CineFreakProvider : MainAPI() {
         return indexItems(parseJsonOrNull<IndexJson>(text))
     }
 
-    private suspend fun searchSiteApi(query: String, page: Int = 1): List<SearchResponse> {
-        val headers = mapOf(
-            "User-Agent" to userAgent,
-            "Accept" to "application/json",
-            "Referer" to "$mainUrl/fast-search/"
-        )
-        val key = runCatching {
-            parseJsonOrNull<SearchKeyJson>(
-                app.post(
-                    "$mainUrl/search-api.php",
-                    headers = headers + ("Origin" to mainUrl),
-                    data = mapOf("st" to "1")
-                ).text
-            )?.k.orEmpty()
-        }.getOrDefault("")
-
-        val result = app.get(
-            "$mainUrl/search-api.php?q=${URLEncoder.encode(query, "UTF-8")}&pg=$page",
-            headers = headers + ("X-CF-ST" to key)
-        ).text.let { parseJsonOrNull<SearchJson>(it) }
-
-        return result?.results.orEmpty().mapNotNull { item ->
+    private fun mapSearchItems(items: List<SearchItem>): List<SearchResponse> =
+        items.mapNotNull { item ->
             val slug = item.l?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val title = cleanTitle(item.t.orEmpty()).ifBlank {
                 slug.substringAfterLast('/').replace('-', ' ')
@@ -244,6 +223,73 @@ class CineFreakProvider : MainAPI() {
                 newMovieSearchResponse(title, url, TvType.Movie) { posterUrl = poster.ifBlank { null } }
             }
         }.distinctBy { it.url }
+
+    /**
+     * Search API của CineFreak.
+     * Request thực tế của trình duyệt:
+     *   GET /search-api.php?q=<query>&pg=<page>
+     *   Accept: application/json
+     *   Referer: https://cinefreak.ch/fast-search/?q=<query>
+     *   User-Agent: Chrome/134
+     * Không cần POST lấy key như code cũ (nguyên nhân search không hoạt động).
+     */
+    private suspend fun searchSiteApi(
+        query: String,
+        page: Int = 1,
+        d: Dbg? = null
+    ): List<SearchResponse> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val apiUrl = "$mainUrl/search-api.php?q=$encoded&pg=$page"
+
+        // ── Cách 1: GET trực tiếp (đúng như trình duyệt) ──
+        runCatching {
+            val text = app.get(
+                apiUrl,
+                headers = mapOf(
+                    "User-Agent" to userAgent,
+                    "Accept" to "application/json",
+                    "Accept-Language" to "en-US,en;q=0.9",
+                    "Referer" to "$mainUrl/fast-search/?q=$encoded",
+                    "X-Requested-With" to "XMLHttpRequest"
+                )
+            ).text
+            val parsed = parseJsonOrNull<SearchJson>(text)
+            if (parsed != null && parsed.results.isNotEmpty()) {
+                d?.log("searchSiteApi(GET) -> ${parsed.results.size} kết quả")
+                return mapSearchItems(parsed.results)
+            }
+            d?.log("searchSiteApi(GET) trả ${parsed?.results?.size ?: -1} kết quả, thử fallback")
+        }.onFailure { d?.err("searchSiteApi GET", it) }
+
+        // ── Cách 2: POST lấy key, GET kèm X-CF-ST (giữ lại phòng server đổi) ──
+        runCatching {
+            val keyHeaders = mapOf(
+                "User-Agent" to userAgent,
+                "Accept" to "application/json",
+                "Referer" to "$mainUrl/fast-search/?q=$encoded",
+                "Origin" to mainUrl
+            )
+            val key = parseJsonOrNull<SearchKeyJson>(
+                app.post(
+                    "$mainUrl/search-api.php",
+                    headers = keyHeaders,
+                    data = mapOf("st" to "1")
+                ).text
+            )?.k.orEmpty()
+            if (key.isNotBlank()) {
+                val text = app.get(
+                    apiUrl,
+                    headers = keyHeaders + ("X-CF-ST" to key)
+                ).text
+                val parsed = parseJsonOrNull<SearchJson>(text)
+                if (parsed != null && parsed.results.isNotEmpty()) {
+                    d?.log("searchSiteApi(POST+GET) -> ${parsed.results.size} kết quả")
+                    return mapSearchItems(parsed.results)
+                }
+            }
+        }.onFailure { d?.err("searchSiteApi POST+GET", it) }
+
+        return emptyList()
     }
 
     private fun cards(html: String, pageUrl: String): List<SearchResponse> {
@@ -341,17 +387,31 @@ class CineFreakProvider : MainAPI() {
         if (query.isBlank()) return emptyList()
         val d = Dbg("search '$query'")
         try {
-            runCatching { searchSiteApi(query) }
+            // 1) Search API chính thức của CineFreak (đã fix)
+            runCatching { searchSiteApi(query, 1, d) }
                 .onFailure { d.err("searchSiteApi", it) }
-                .getOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
+                .getOrNull()?.takeIf { it.isNotEmpty() }?.let {
+                    d.log("search OK qua searchSiteApi: ${it.size} kết quả")
+                    return it
+                }
+
+            // 2) Fallback: index search bên thứ ba
             runCatching { indexSearch(query) }
                 .onFailure { d.err("indexSearch", it) }
-                .getOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
+                .getOrNull()?.takeIf { it.isNotEmpty() }?.let {
+                    d.log("search OK qua indexSearch: ${it.size} kết quả")
+                    return it
+                }
+
+            // 3) Fallback: parse HTML trang ?s=
             val html = app.get(
                 "$mainUrl/?s=${URLEncoder.encode(query, "UTF-8")}",
                 headers = mapOf("User-Agent" to userAgent, "Referer" to "$mainUrl/")
             ).text
-            return cards(html, mainUrl)
+            val parsed = cards(html, mainUrl)
+            d.log("search qua HTML cards: ${parsed.size} kết quả")
+            if (parsed.isEmpty()) d.copy("search không có kết quả")
+            return parsed
         } catch (e: Throwable) {
             if (e is java.util.concurrent.CancellationException) throw e
             d.err("search", e)
@@ -392,14 +452,12 @@ class CineFreakProvider : MainAPI() {
                 ?: doc.selectFirst(".entry-content, .description, .summary")?.text()
             val year = Regex("""\b(19\d{2}|20\d{2})\b""").find(title)?.value?.toIntOrNull()
 
-            // API phát mới (từ 11/10/2026)
             val playApi = Regex("""const\s+PLAY_API\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
                 ?.replace("\\/", "/").orEmpty()
             val siteKey = Regex("""const\s+TS_SITE_KEY\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
                 ?: defaultTsKey
             d.log("PLAY_API=${playApi.ifBlank { "(không thấy)" }} siteKey=$siteKey")
 
-            // dataset = {"type":"movie"|"series","sources":"m","seasons":[{season_name,episodes:[{ep_num,ep_title,sources,k}]}]}
             val datasetNode: JsonNode? = html.indexOf("const dataset = ").let { i ->
                 if (i < 0) null else runCatching {
                     mapper.readTree(html.substring(i + "const dataset = ".length))
@@ -464,27 +522,28 @@ class CineFreakProvider : MainAPI() {
             throw e
         }
     }
-// ─────────────────────── phụ đề: OpenSubtitles + SubDL ───────────────────────
- 
+
+    // ─────────────────────── phụ đề: OpenSubtitles + SubDL ───────────────────────
+
     private data class SubtitleMediaRef(
-        val type: String, // movie | tv
+        val type: String,
         val tmdbId: Int,
         val season: Int?,
         val episode: Int?
     )
- 
+
     private data class SubtitleIdentity(val tmdbId: Int, val imdbId: String)
- 
+
     private data class SubtitleCandidate(
         val source: String,
         val langLabel: String,
         val url: String,
         val releaseHint: String
     )
- 
+
     private fun extractImdbId(text: String): String =
         Regex("""(?i)\btt\d{7,10}\b""").find(text)?.value.orEmpty()
- 
+
     private fun appendSubExtFragment(url: String, formatHint: String = "srt"): String {
         val lower = url.lowercase()
         if (lower.contains(".srt") || lower.contains(".vtt") || lower.contains(".ass") || lower.contains(".ssa")) {
@@ -498,7 +557,7 @@ class CineFreakProvider : MainAPI() {
         }
         return "$url#file.$ext"
     }
- 
+
     private suspend fun tmdbGet(path: String): JSONObject? {
         val sep = if (path.contains("?")) "&" else "?"
         for (k in tmdbHosts.indices) {
@@ -542,7 +601,7 @@ class CineFreakProvider : MainAPI() {
         }
         return null
     }
- 
+
     private fun normalizeSubtitleTitle(value: String): String = value
         .replace(Regex("""\b(19\d{2}|20\d{2})\b"""), " ")
         .replace(
@@ -553,7 +612,7 @@ class CineFreakProvider : MainAPI() {
         .replace(Regex("""[^a-zA-Z0-9]+"""), " ")
         .trim()
         .lowercase()
- 
+
     private fun subtitleTitleScore(a: String, b: String): Double {
         val left = normalizeSubtitleTitle(a)
         val right = normalizeSubtitleTitle(b)
@@ -567,8 +626,7 @@ class CineFreakProvider : MainAPI() {
         if (la.isEmpty() || rb.isEmpty()) return 0.0
         return la.intersect(rb).size.toDouble() / la.union(rb).size.toDouble()
     }
- 
-    /** Tìm TMDB/IMDb ID khi HTML CineFreak không nhúng IMDb ID. */
+
     private suspend fun resolveSubtitleIdentity(
         title: String,
         year: Int?,
@@ -603,7 +661,7 @@ class CineFreakProvider : MainAPI() {
                     if (year == null || candidateYear == null) 0 else kotlin.math.abs(year - candidateYear)
                 }
         )
- 
+
         for (candidate in candidates.take(4)) {
             val details = tmdbGet("/$type/${candidate.id}?append_to_response=external_ids") ?: continue
             val imdbId = details.optString("imdb_id", "").ifBlank {
@@ -613,8 +671,7 @@ class CineFreakProvider : MainAPI() {
         }
         return null
     }
- 
-    // Proxy loopback: chỉ tải và giải nén ZIP SubDL khi người xem thực sự chọn subtitle.
+
     private object CineFreakSubdlProxy {
         private data class Entry(
             val zipUrl: String,
@@ -623,13 +680,13 @@ class CineFreakProvider : MainAPI() {
             val episode: Int?,
             val userAgent: String
         )
- 
+
         private var serverSocket: ServerSocket? = null
         private var port: Int = -1
         private val sequence = AtomicInteger(0)
         private val entries = ConcurrentHashMap<String, Entry>()
         private val memoryCache = ConcurrentHashMap<String, Pair<String, ByteArray>>()
- 
+
         @Synchronized
         fun ensureStarted(): Int {
             if (port > 0 && serverSocket?.isClosed == false) return port
@@ -650,7 +707,7 @@ class CineFreakProvider : MainAPI() {
                 port
             }.getOrDefault(-1)
         }
- 
+
         fun register(
             zipUrl: String,
             isTv: Boolean,
@@ -665,7 +722,7 @@ class CineFreakProvider : MainAPI() {
             entries[token] = Entry(zipUrl, isTv, season, episode, userAgent)
             return "http://127.0.0.1:$localPort/subdl/$token.srt"
         }
- 
+
         private fun handleClient(socket: Socket) {
             try {
                 socket.soTimeout = 15_000
@@ -709,7 +766,7 @@ class CineFreakProvider : MainAPI() {
                 try { socket.close() } catch (_: Exception) { }
             }
         }
- 
+
         private fun fetchAndUnzip(entry: Entry): Pair<String, ByteArray>? {
             val zipBytes = downloadBlocking(
                 entry.zipUrl,
@@ -755,7 +812,7 @@ class CineFreakProvider : MainAPI() {
             val mime = if (head.contains("WEBVTT", true)) "text/vtt; charset=utf-8" else "application/x-subrip; charset=utf-8"
             return mime to zipBytes
         }
- 
+
         private fun matchesEpisodeHint(fileName: String, season: Int?, episode: Int?): Boolean {
             if (season == null || episode == null) return true
             val lower = fileName.lowercase()
@@ -766,7 +823,7 @@ class CineFreakProvider : MainAPI() {
                 "${season}x${e2}", "${s2}x${e2}", "episode.${e2}", "episode_${e2}", "ep${e2}"
             ).any { lower.contains(it) }
         }
- 
+
         private fun downloadBlocking(url: String, headers: Map<String, String>): ByteArray? {
             var current = url
             for (hop in 0..3) {
@@ -798,7 +855,7 @@ class CineFreakProvider : MainAPI() {
             return null
         }
     }
- 
+
     private suspend fun queryOpenSubtitlesRest(
         ref: SubtitleMediaRef,
         imdbId: String
@@ -837,7 +894,7 @@ class CineFreakProvider : MainAPI() {
             out
         }.flatten()
     }
- 
+
     private suspend fun queryOpenSubtitlesStremio(
         ref: SubtitleMediaRef,
         imdbId: String
@@ -877,7 +934,7 @@ class CineFreakProvider : MainAPI() {
         }
         return output
     }
- 
+
     private suspend fun querySubdl(
         ref: SubtitleMediaRef,
         imdbId: String,
@@ -944,7 +1001,7 @@ class CineFreakProvider : MainAPI() {
         }.onFailure { d.err("querySubdl", it) }
         return output
     }
- 
+
     private suspend fun fetchSubtitleList(
         ref: SubtitleMediaRef,
         imdbId: String,
@@ -970,8 +1027,7 @@ class CineFreakProvider : MainAPI() {
         d.log("Đã nạp $count phụ đề OpenSubtitles/SubDL (IMDb=${imdbId.ifBlank { "không có" }}, TMDB=${ref.tmdbId})")
         return count
     }
- 
-    /** Nạp danh sách phụ đề dựa trên metadata đã gắn vào payload ở bước load(). */
+
     private suspend fun loadSubtitlesFromPayload(
         parts: List<String>,
         subtitleCallback: (SubtitleFile) -> Unit,
@@ -982,8 +1038,7 @@ class CineFreakProvider : MainAPI() {
         var title = parts.getOrNull(4).orEmpty()
         var year = parts.getOrNull(5)?.toIntOrNull()
         var imdbId = parts.getOrNull(6).orEmpty().let { extractImdbId(it) }
- 
-        // Payload của bản CineFreak cũ chỉ có 4 trường; đọc lại HTML để lấy metadata khi cần.
+
         if (pageUrl.startsWith("http") && title.isBlank()) {
             val html = runCatching {
                 app.get(pageUrl, headers = mapOf("User-Agent" to userAgent, "Referer" to "$mainUrl/"), timeout = 12L).text
@@ -998,19 +1053,19 @@ class CineFreakProvider : MainAPI() {
                 if (imdbId.isBlank()) imdbId = extractImdbId(html)
             }
         }
- 
+
         if (title.isBlank() && imdbId.isBlank()) {
             d.log("Bỏ qua tra cứu phụ đề: payload cũ không có title/IMDb ID và không đọc lại được trang phim")
             return 0
         }
- 
+
         val episodeMatch = Regex("""(?i)^e(\d+)_(\d+)""").find(episodeKey)
             ?: Regex("""(?i)^s(\d+)e(\d+)""").find(episodeKey)
         val isTv = episodeMatch != null || isSeries(title, pageUrl)
         val type = if (isTv) "tv" else "movie"
         val season = episodeMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: if (isTv) 1 else null
         val episode = episodeMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: if (isTv) 1 else null
- 
+
         var tmdbId = 0
         if (imdbId.isBlank()) {
             val identity = resolveSubtitleIdentity(title, year, type)
@@ -1019,13 +1074,14 @@ class CineFreakProvider : MainAPI() {
                 imdbId = identity.imdbId
                 d.log("TMDB match: id=$tmdbId IMDb=${imdbId.ifBlank { "không có" }}")
             } else {
-                d.log("Không tìm được TMDB/IMDb ID cho '$title'${year?.let { " ($it)" } ?: ""}")
+                d.log("Không tìm được TMDB/Imdb ID cho '$title'${year?.let { " ($it)" } ?: ""}")
             }
         }
- 
+
         val ref = SubtitleMediaRef(type, tmdbId, season, episode)
         return fetchSubtitleList(ref, imdbId, subtitleCallback, d)
     }
+
     // ───────────────────────── phát: PLAY_API ─────────────────────────
 
     private class PlayResp(val status: Int, val state: String, val url: String, val need: String, val message: String, val raw: String)
@@ -1042,7 +1098,6 @@ class CineFreakProvider : MainAPI() {
         )
     }
 
-    /** Tầng A: gọi thẳng bằng HTTP (chỉ chạy được khi web chưa đòi Turnstile / cho phép fallback). */
     private suspend fun playHttp(d: Dbg, api: String, ep: String, pageUrl: String): PlayResp? {
         return try {
             val r = app.post(
@@ -1146,7 +1201,6 @@ class CineFreakProvider : MainAPI() {
         .replace("__EP__", JSONObject.quote(ep))
         .replace("__KEY__", JSONObject.quote(siteKey))
 
-    /** Tầng B: chạy đúng đoạn JS của web trong WebView (có Turnstile) rồi nhận kết quả qua "beacon". */
     private suspend fun playWebView(d: Dbg, api: String, ep: String, siteKey: String, pageUrl: String): PlayResp? {
         return try {
             d.log("B) WebView mở $pageUrl (ep=$ep)")
@@ -1215,7 +1269,6 @@ class CineFreakProvider : MainAPI() {
         return cipher.doFinal(ciphertext).toString(Charsets.UTF_8)
     }
 
-    /** Gọi thử đúng URL video bằng Range để biết server có chấp nhận header này không. */
     private suspend fun probe(d: Dbg, tag: String, url: String, headers: Map<String, String>): Boolean {
         return try {
             val r = app.get(url, headers = headers + ("Range" to "bytes=0-1023"))
@@ -1249,7 +1302,6 @@ class CineFreakProvider : MainAPI() {
         val origin = runCatching { URI(referer).let { "${it.scheme}://${it.host}" } }.getOrDefault(mainUrl)
         d.log("LINK $label type=$type len=${url.length} url=${url.take(110)}...")
         d.log("   headers=$headers")
-        // vài kiểu header, chọn kiểu đầu tiên mà server trả được dữ liệu
         val ck = headers["Cookie"]?.let { mapOf("Cookie" to it) } ?: emptyMap()
         val variants = linkedMapOf(
             "như-trình-duyệt" to (mapOf("User-Agent" to userAgent) + ck),
@@ -1279,7 +1331,6 @@ class CineFreakProvider : MainAPI() {
         return use
     }
 
-    /** Lấy name=value từ các header Set-Cookie của một phản hồi. */
     private fun setCookies(r: com.lagradost.nicehttp.NiceResponse): Map<String, String> {
         val out = LinkedHashMap<String, String>()
         runCatching {
@@ -1294,7 +1345,6 @@ class CineFreakProvider : MainAPI() {
         return out
     }
 
-    /** Tầng C1: đọc trang trình phát vidzer bằng HTTP (qk + apiUrl + AES-GCM). */
     private suspend fun vidzerHttp(
         d: Dbg,
         playerUrl: String,
@@ -1320,7 +1370,6 @@ class CineFreakProvider : MainAPI() {
                 ?: Regex("""["']apiUrl["']\s*:\s*["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
             if (qk.isNullOrBlank() || apiPath.isNullOrBlank()) {
                 d.log("C1) thiếu qk/apiUrl (qk=${!qk.isNullOrBlank()}, api=${!apiPath.isNullOrBlank()}). Đầu HTML: ${html.take(300).replace('\n', ' ')}")
-                // thử tìm link media ngay trong HTML
                 val direct = Regex("""https?:[^"'\s<>\\]+\.(?:m3u8|mp4|mkv|webm)[^"'\s<>\\]*""", RegexOption.IGNORE_CASE)
                     .find(html.replace("\\/", "/"))?.value
                 if (direct != null) {
@@ -1361,7 +1410,6 @@ class CineFreakProvider : MainAPI() {
             val baseHeaders = mapOf("Referer" to url, "User-Agent" to userAgent) +
                 (if (cookieHeader.isNotEmpty()) mapOf("Cookie" to cookieHeader) else emptyMap())
 
-            // ── phụ đề ──
             val subtitles = root.path("subtitleTracks")
             d.log("C1) subtitleTracks=${subtitles.toString().replace(Regex("\"url\":\"([^\"]{0,70})[^\"]*\""), "\"url\":\"$1...\"").take(500)}")
             val subHeaders = baseHeaders
@@ -1385,8 +1433,7 @@ class CineFreakProvider : MainAPI() {
                 d.log("C1) phụ đề: $label -> ${subUrl.take(90)}")
             }
 
-            // ── tất cả độ phân giải ──
-            val list = ArrayList<Pair<String, Int>>() // url, quality
+            val list = ArrayList<Pair<String, Int>>()
             val resolutionNodes = root.path("resolutions")
             for (i in 0 until resolutionNodes.size()) {
                 val item = resolutionNodes[i]
@@ -1416,7 +1463,6 @@ class CineFreakProvider : MainAPI() {
         }
     }
 
-    /** Tầng C2: mở trình phát vidzer trong WebView, bắt request video thật. */
     private suspend fun vidzerWebView(d: Dbg, playerUrl: String, callback: (ExtractorLink) -> Unit): Boolean {
         return try {
             val url = if (playerUrl.contains("?")) playerUrl else "$playerUrl?autoplay=1"
