@@ -35,12 +35,13 @@ class Phim321Plugin : Plugin() {
 }
 
 /**
- * 321Phim v3.2 — Multi-source playlist + Free streaming API fallback
- * - Phase 1  : vixsrc-playlist (main) + probe song song
- * - Phase 1.5: thử tất cả player API khác của 321movies.xyz (vidlink, 2embed, vidsrc, v.v.)
- * - Phase 2  : WebView cookie injection (best-effort, CDN ModSecurity không nhả cookie)
- * - Phase 3  : intercept player WebView (cải tiến — poll play button, dump HTML khi fail)
- * - Phase 4  : fallback sang free streaming API (vidlink.pro, vidsrc.xyz, 2embed.cc, multiembed.mov)
+ * 321Phim v3.3 — Final multi-phase
+ * Phase 1  : vixsrc-playlist chính + probe song song
+ * Phase 1.5: thử player API khác của 321movies
+ * Phase 2  : WebView cookie injection (best-effort)
+ * Phase 3  : intercept player WebView (timeout 20s)
+ * Phase 4a : free streaming APIs qua HTTP probe
+ * Phase 4b : free streaming APIs qua WebView intercept (nếu 4a fail)
  */
 class Phim321Provider : MainAPI() {
     override var mainUrl = "https://321movies.xyz"
@@ -61,7 +62,6 @@ class Phim321Provider : MainAPI() {
     private val maxStreams = 20
     private val subDLAPIKey = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
 
-    // Player API khác của 321movies có thể trả về CDN không bị block
     private val altPlayerProviders = listOf(
         "vixsrc", "vidlink", "vidsrc", "2embed", "superembed",
         "videasy", "vidcloud", "upcloud", "wcofun", "streamtape"
@@ -337,10 +337,6 @@ class Phim321Provider : MainAPI() {
         return null
     }
 
-    /**
-     * Phase 1.5: Thử các player API khác của 321movies để tìm CDN không bị block.
-     * Ví dụ: vidlink-playlist, vidsrc-playlist, 2embed-playlist…
-     */
     private fun tryAltPlaylists(ref: Ref, log: StringBuilder): List<Cand> {
         val out = mutableListOf<Cand>()
         val client = app.baseClient.newBuilder()
@@ -351,7 +347,7 @@ class Phim321Provider : MainAPI() {
             if (ref.tv) "&season=${ref.season ?: 1}&episode=${ref.episode ?: 1}" else ""
         val h = siteHeaders(mapOf("Accept" to "application/json"))
         for (provider in altPlayerProviders) {
-            if (provider == "vixsrc") continue // đã thử ở Phase 1
+            if (provider == "vixsrc") continue
             val url = "$mainUrl/api/player/${provider}-playlist?$baseQ"
             val (code, body) = blockingGet(client, url, h)
             val preview = body.trim().take(60).replace('\n', ' ')
@@ -429,8 +425,6 @@ class Phim321Provider : MainAPI() {
         java.net.URLDecoder.decode(raw, "UTF-8").takeIf { it.startsWith("http") }
     }.getOrNull()
 
-    private fun isProxy(url: String) = url.contains(".workers.dev/") || url.contains("/m3u8-proxy/")
-
     private fun probeOne(client: OkHttpClient, url: String, setA: Map<String, String>): Verdict {
         val notes = StringBuilder()
         var first: Verdict? = null
@@ -473,7 +467,7 @@ class Phim321Provider : MainAPI() {
         } finally { pool.shutdownNow() }
     }
 
-    // ═══ PHASE 2: WebView Cookie ═══
+    // ═══ WebView helpers ═══
     private val webviewCookieCache = ConcurrentHashMap<String, String>()
 
     private suspend fun getCookieViaWebView(url: String, log: StringBuilder): String? {
@@ -508,9 +502,8 @@ class Phim321Provider : MainAPI() {
         }
     }
 
-    // ═══ PHASE 3: Intercept player (poll button) ═══
     private suspend fun interceptM3u8FromPlayer(pageUrl: String, log: StringBuilder): String? {
-        log.append("  [webview] Intercept player $pageUrl\n")
+        log.append("  [webview] Intercept $pageUrl\n")
         return try {
             val resolver = WebViewResolver(
                 interceptUrl = Regex("""(?i)\.m3u8(\?|$)|/playlist\.m3u8"""),
@@ -538,7 +531,7 @@ class Phim321Provider : MainAPI() {
                         setInterval(tryClick, 1500);
                     })();
                 """.trimIndent(),
-                scriptCallback = null, timeout = 60_000L
+                scriptCallback = null, timeout = 20_000L
             )
             val (req, _) = resolver.resolveUsingWebView(
                 Request.Builder().url(pageUrl).header("User-Agent", ua).build()
@@ -548,7 +541,7 @@ class Phim321Provider : MainAPI() {
                 log.append("  [webview] OK m3u8: ${m3u8.take(150)}\n")
                 m3u8
             } else {
-                log.append("  [webview] Không bắt được (60s)\n")
+                log.append("  [webview] Không bắt được (20s)\n")
                 null
             }
         } catch (e: Throwable) {
@@ -557,24 +550,15 @@ class Phim321Provider : MainAPI() {
         }
     }
 
-    // ═══ PHASE 4: Free streaming APIs fallback ═══
-    /**
-     * Thử các API streaming miễn phí phổ biến dùng TMDB/IMDb ID.
-     * Trả về list URL m3u8 tìm được.
-     */
+    // ═══ Phase 4a: HTTP free APIs ═══
     private suspend fun tryFreeStreamingApis(
-        tmdbId: String,
-        imdbId: String?,
-        season: Int?,
-        episode: Int?,
-        log: StringBuilder
-    ): List<Pair<String, String>> { // (url, label)
+        tmdbId: String, imdbId: String?, season: Int?, episode: Int?, log: StringBuilder
+    ): List<Pair<String, String>> {
         val out = mutableListOf<Pair<String, String>>()
         val h = mapOf("User-Agent" to ua, "Accept" to "*/*")
         val client = app.baseClient.newBuilder()
             .callTimeout(15, TimeUnit.SECONDS).followRedirects(true).build()
 
-        // 1) vidlink.pro — API đơn giản
         runCatching {
             val u = if (season != null && episode != null)
                 "https://vidlink.pro/api/b/tv/$tmdbId/$season/$episode"
@@ -587,8 +571,6 @@ class Phim321Provider : MainAPI() {
                 }
             }
         }
-
-        // 2) vidsrc.xyz — parse embed HTML
         runCatching {
             val u = if (season != null && episode != null && imdbId != null)
                 "https://vidsrc.xyz/embed/tv/$imdbId/$season/$episode"
@@ -602,8 +584,6 @@ class Phim321Provider : MainAPI() {
                 }
             }
         }
-
-        // 3) 2embed.cc — parse embed HTML
         runCatching {
             val u = if (season != null && episode != null)
                 "https://www.2embed.cc/embedtv/$tmdbId&s=$season&e=$episode"
@@ -614,14 +594,11 @@ class Phim321Provider : MainAPI() {
                 Regex("""https?://[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*""").findAll(body).forEach { m ->
                     out.add(m.value to "2Embed")
                 }
-                // 2embed nhúng iframe với file=... hoặc source=...
                 Regex("""(?:source|file)\s*[:=]\s*["']([^"']+\.m3u8[^"']*)["']""").findAll(body).forEach { m ->
                     out.add(m.groupValues[1] to "2Embed")
                 }
             }
         }
-
-        // 4) multiembed.mov — redirect tới embed thật
         runCatching {
             val u = if (season != null && episode != null)
                 "https://multiembed.mov/?video_id=$tmdbId&tmdb=1&s=$season&e=$episode"
@@ -634,7 +611,6 @@ class Phim321Provider : MainAPI() {
                 }
             }
         }
-
         return out.distinctBy { it.first }
     }
 
@@ -654,19 +630,17 @@ class Phim321Provider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val log = StringBuilder("321Phim loadLinks (v3.2 multi-source)\ndata=$data\n")
+        val log = StringBuilder("321Phim loadLinks (v3.3 final)\ndata=$data\n")
         var found = false
         var verified = 0
         try {
             val ref = refOf(data) ?: run { log.append("URL không nhận ra\n"); return false }
 
-            // ── Lấy metadata TMDB (cho phụ đề + Phase 4 fallback) ──
             val metaPath = if (ref.tv) "/tv/${ref.id}?append_to_response=external_ids"
                            else "/movie/${ref.id}?append_to_response=external_ids"
             val meta = tmdbGet(metaPath, "vi-VN")
             val imdbId = meta?.optJSONObject("external_ids")?.str("imdb_id")
 
-            // ── Playlist chính + phụ đề ──
             val payload = playerPlaylist(ref, log)
             val tracks = payload?.optJSONArray("tracks")
             if (tracks != null) {
@@ -680,7 +654,6 @@ class Phim321Provider : MainAPI() {
             runCatching { fetchSubtitlesFromOpenSubtitles(ref.id, subtitleCallback) }
             runCatching { fetchSubtitlesFromSubDL(ref.id, subtitleCallback) }
 
-            // ── Thu thập candidates: main playlist + alt playlist ──
             val seen = HashSet<String>()
             val cands = mutableListOf<Cand>()
             val groups = payload?.optJSONArray("playlist") ?: JSONArray()
@@ -697,7 +670,7 @@ class Phim321Provider : MainAPI() {
             }
             log.append("nguồn chính: ${cands.size}\n")
 
-            // ── PHASE 1.5: thử player API khác ──
+            // ── PHASE 1.5 ──
             log.append("\n── PHASE 1.5: Alt player APIs ──\n")
             val altCands = tryAltPlaylists(ref, log)
             for (c in altCands) {
@@ -705,11 +678,13 @@ class Phim321Provider : MainAPI() {
             }
             log.append("nguồn sau phase 1.5: ${cands.size}\n")
 
-            // ── PHASE 1: probe song song ──
             if (cands.isNotEmpty()) {
+                // ── PHASE 1 ──
                 val verdicts = probeAll(cands, siteHeaders())
                 val ok = mutableListOf<Pair<Cand, Verdict>>()
                 val unknown = mutableListOf<Pair<Cand, Verdict>>()
+
+                // Client dùng chung cho Phase 2/3/4
                 val probeClient = app.baseClient.newBuilder()
                     .callTimeout(10, TimeUnit.SECONDS).followRedirects(true).build()
 
@@ -722,11 +697,10 @@ class Phim321Provider : MainAPI() {
                     }
                 }
 
-                // ── PHASE 2: WebView cookie ──
+                // ── PHASE 2 ──
                 if (ok.isEmpty()) {
                     log.append("\n── PHASE 2: WebView Cookie ──\n")
                     val triedHosts = mutableSetOf<String>()
-                    
                     for (c in cands) {
                         val targetUrl = innerUrl(c.url) ?: c.url
                         val host = runCatching { URI(targetUrl).host }.getOrNull() ?: continue
@@ -747,7 +721,7 @@ class Phim321Provider : MainAPI() {
                     }
                 }
 
-                // ── PHASE 3: Intercept player ──
+                // ── PHASE 3 ──
                 if (ok.isEmpty()) {
                     log.append("\n── PHASE 3: Intercept player ──\n")
                     val pagePath = if (ref.tv && ref.season != null && ref.episode != null)
@@ -767,20 +741,72 @@ class Phim321Provider : MainAPI() {
                     }
                 }
 
-                // ── PHASE 4: Free streaming APIs ──
+                // ── PHASE 4: Free APIs ──
                 if (ok.isEmpty()) {
-                    log.append("\n── PHASE 4: Free streaming APIs ──\n")
-                    val freeUrls = tryFreeStreamingApis(ref.id, imdbId, ref.season, ref.episode, log)
-                    for ((url, label) in freeUrls) {
+                    log.append("\n── PHASE 4: Free APIs ──\n")
+
+                    // 4a. HTTP probe nhanh
+                    val freeHttpUrls = tryFreeStreamingApis(ref.id, imdbId, ref.season, ref.episode, log)
+                    for ((url, label) in freeHttpUrls) {
                         val hs = mapOf(
                             "User-Agent" to ua,
                             "Referer" to "https://${runCatching { URI(url).host }.getOrDefault("")}/",
                             "Accept" to "*/*"
                         )
                         val v = chain(probeClient, url, hs)
-                        log.append("  [free-check] $label -> ${v.state} (${v.note.take(60)})\n")
-                        if (v.state == "ok") {
-                            ok.add(Cand(url, label, label, "hls", 10) to v.copy(headers = hs))
+                        log.append("  [http-free] $label -> ${v.state} (${v.note.take(60)})\n")
+                        if (v.state == "ok") ok.add(Cand(url, label, label, "hls", 10) to v.copy(headers = hs))
+                    }
+
+                    // 4b. WebView intercept free APIs nếu 4a fail
+                    if (ok.isEmpty()) {
+                        log.append("  ── 4b: WebView intercept free APIs ──\n")
+                        val embedUrls = mutableListOf<Pair<String, String>>()
+
+                        embedUrls.add(
+                            (if (ref.season != null && ref.episode != null)
+                                "https://vidlink.pro/tv/${ref.id}/${ref.season}/${ref.episode}"
+                            else "https://vidlink.pro/movie/${ref.id}") to "VidLink"
+                        )
+                        embedUrls.add(
+                            (if (ref.season != null && ref.episode != null)
+                                "https://www.2embed.cc/embedtv/${ref.id}&s=${ref.season}&e=${ref.episode}"
+                            else "https://www.2embed.cc/embed/${ref.id}") to "2Embed"
+                        )
+                        embedUrls.add(
+                            (if (ref.season != null && ref.episode != null)
+                                "https://multiembed.mov/?video_id=${ref.id}&tmdb=1&s=${ref.season}&e=${ref.episode}"
+                            else "https://multiembed.mov/?video_id=${ref.id}&tmdb=1") to "MultiEmbed"
+                        )
+                        if (imdbId != null && imdbId.startsWith("tt")) {
+                            embedUrls.add(
+                                (if (ref.season != null && ref.episode != null)
+                                    "https://vidsrc.to/embed/tv/$imdbId/${ref.season}/${ref.episode}"
+                                else "https://vidsrc.to/embed/movie/$imdbId") to "VidSrc.to"
+                            )
+                            embedUrls.add(
+                                (if (ref.season != null && ref.episode != null)
+                                    "https://vidsrc.xyz/embed/tv/$imdbId/${ref.season}/${ref.episode}"
+                                else "https://vidsrc.xyz/embed/movie/$imdbId") to "VidSrc.xyz"
+                            )
+                        }
+
+                        for ((embedUrl, label) in embedUrls) {
+                            log.append("  [webview-free] $label: ${embedUrl.take(70)}\n")
+                            val m3u8 = interceptM3u8FromPlayer(embedUrl, log)
+                            if (m3u8 != null) {
+                                val host = runCatching { URI(m3u8).host }.getOrNull().orEmpty()
+                                val cookie = CookieManager.getInstance().getCookie(m3u8).orEmpty()
+                                val hs = mutableMapOf(
+                                    "User-Agent" to ua,
+                                    "Referer" to "https://$host/",
+                                    "Accept" to "*/*"
+                                )
+                                if (cookie.isNotBlank()) hs["Cookie"] = cookie
+                                ok.add(Cand(m3u8, label, "$label (WebView)", "hls", 5)
+                                    to Verdict("ok", true, hs, "free-webview", m3u8))
+                                log.append("  [webview-free] $label OK: ${m3u8.take(100)}\n")
+                            }
                         }
                     }
                 }
