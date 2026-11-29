@@ -13,7 +13,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -36,10 +35,11 @@ class Phim321Plugin : Plugin() {
 }
 
 /**
- * 321Phim v3.0 — WebView + Cookie Injection
+ * 321Phim v3.1 — WebView + Cookie Injection
  * - HTTP probe song song (giữ nguyên)
  * - Nếu fail: WebView mở m3u8 URL → lấy cf_clearance → retry OkHttp
  * - Fallback cuối: WebView mở trang 321movies → intercept m3u8 từ player thật
+ * - Đã fix: không dùng kotlinx.coroutines.delay (dùng Thread.sleep thay thế)
  */
 class Phim321Provider : MainAPI() {
     override var mainUrl = "https://321movies.xyz"
@@ -191,7 +191,6 @@ class Phim321Provider : MainAPI() {
         val poster = image(d.str("poster_path"), "w500") ?: image(d.str("backdrop_path"), "w780")
         val backdrop = image(d.str("backdrop_path") ?: d.str("poster_path"), "w1280")
         val year = yearOf(if (ref.tv) d.str("first_air_date") else d.str("release_date"))
-        val imdbId = d.optJSONObject("external_ids")?.str("imdb_id").orEmpty()
         val tags = mutableListOf<String>()
         d.optJSONArray("genres")?.let { g ->
             for (i in 0 until g.length()) g.optJSONObject(i)?.str("name")?.let { tags.add(it) }
@@ -498,10 +497,7 @@ class Phim321Provider : MainAPI() {
         }
     }
 
-    // ═══════════ WEBVIEW COOKIE INJECTION — HƯỚNG TIẾP CẬN MỚI ═══════════
-    /**
-     * Cache cookie theo host để tránh mở WebView nhiều lần cho cùng một CDN.
-     */
+    // ═══════════ WEBVIEW COOKIE INJECTION ═══════════
     private val webviewCookieCache = ConcurrentHashMap<String, String>()
 
     /**
@@ -528,7 +524,8 @@ class Phim321Provider : MainAPI() {
                     Request.Builder().url(url).header("User-Agent", ua).build()
                 )
             }
-            delay(2_000L)
+            // Đã fix: không dùng kotlinx.coroutines.delay
+            Thread.sleep(2_000L)
             val cookie = runCatching {
                 CookieManager.getInstance().getCookie(url)
             }.getOrNull()
@@ -608,7 +605,7 @@ class Phim321Provider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val log = StringBuilder("321Phim loadLinks (v3.0 WebView mode)\ndata=$data\n")
+        val log = StringBuilder("321Phim loadLinks (v3.1 WebView mode)\ndata=$data\n")
         var found = false
         var verified = 0
         try {
@@ -665,7 +662,6 @@ class Phim321Provider : MainAPI() {
 
                 val ok = mutableListOf<Pair<Cand, Verdict>>()
                 val unknown = mutableListOf<Pair<Cand, Verdict>>()
-                val failed = mutableListOf<Cand>()
 
                 cands.forEachIndexed { i, c ->
                     val v = verdicts[i]
@@ -675,9 +671,7 @@ class Phim321Provider : MainAPI() {
                     when (v.state) {
                         "ok" -> ok.add(c to v)
                         "unknown" -> unknown.add(c to v)
-                        else -> failed.add(c)
                     }
-                    if (v.state != "ok") failed.add(c)
                 }
 
                 // ══ PHASE 2: WebView Cookie Injection ══
@@ -689,7 +683,6 @@ class Phim321Provider : MainAPI() {
                         .followRedirects(true)
                         .build()
 
-                    // Bước 2a: Lấy cookie từ WebView cho từng CDN host
                     for (c in cands) {
                         val targetUrl = innerUrl(c.url) ?: c.url
                         val host = runCatching { URI(targetUrl).host }.getOrNull() ?: continue
@@ -697,7 +690,6 @@ class Phim321Provider : MainAPI() {
                         getCookieViaWebView(targetUrl, log)
                     }
 
-                    // Bước 2b: Retry chain với cookie
                     for (c in cands) {
                         val targetUrl = innerUrl(c.url) ?: c.url
                         val host = runCatching { URI(targetUrl).host }.getOrNull() ?: continue
@@ -744,7 +736,6 @@ class Phim321Provider : MainAPI() {
                     }
                 }
 
-                // Sắp xếp và emit
                 val order = Comparator<Pair<Cand, Verdict>> { a, b ->
                     val ha = heightOf(a.first.label).let { if (it == 0) 500 else it }
                     val hb = heightOf(b.first.label).let { if (it == 0) 500 else it }
@@ -859,7 +850,7 @@ class Phim321Provider : MainAPI() {
                 val item = arr.optJSONObject(i) ?: continue
                 val subUrl = item.optString("url", "").trim()
                 if (!subUrl.startsWith("http")) continue
-                when (val lang = item.optString("lang", "").lowercase()) {
+                when (item.optString("lang", "").lowercase()) {
                     "vie", "vi" -> {
                         if (vi >= 3) continue; vi++
                         callback(SubtitleFile("Tiếng Việt • OpenSub-V3", appendSubExtFragment(subUrl)))
