@@ -6,6 +6,7 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import android.widget.Toast
+import com.fasterxml.jackson.databind.DeserializationFeature                       // ★ thêm
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
@@ -34,13 +35,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
 
 /**
- * CineFreak v12
+ * CineFreak v19
  *
- * Sửa từ v11:
- *   - searchSiteApi: request thực tế của trình duyệt chỉ là GET
- *     "search-api.php?q=...&pg=..." với header Referer = fast-search/?q=...
- *     KHÔNG cần POST lấy key (X-CF-ST). Hàm cũ POST trước → thất bại → key rỗng →
- *     GET với X-CF-ST:"" bị reject → search trả rỗng.
+ * Sửa từ v18:
+ *   - Jackson mapper tắt FAIL_ON_UNKNOWN_PROPERTIES (nguyên nhân gốc: JSON có
+ *     field "d","q" và top-level "total","page","total_pages","suggested" không
+ *     có trong data class → ném exception → parse trả null → search rỗng).
+ *   - Thêm log HTTP code + 150 ký tự đầu response để chẩn đoán Cloudflare.
  *   - Giữ nguyên toàn bộ logic load / loadLinks / phụ đề / Vidzer / WebView.
  */
 class CineFreakProvider : MainAPI() {
@@ -61,10 +62,13 @@ class CineFreakProvider : MainAPI() {
         "$mainUrl/web-series/" to "Web Series"
     )
 
+    // ★ Tắt FAIL_ON_UNKNOWN_PROPERTIES — nguyên nhân gốc của search không hoạt động
     private val mapper = jacksonObjectMapper()
+        .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+
     private val indexApi = "https://search.yagaverse.net/api/search"
     private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    private val version = 18
+    private val version = 19
     private val defaultTsKey = "0x4AAAAAAFUUpvP7IaTI_12V"
 
     private val tmdbHosts = listOf(
@@ -164,11 +168,14 @@ class CineFreakProvider : MainAPI() {
 
     private data class SearchKeyJson(val k: String? = null)
     private data class SearchJson(val results: List<SearchItem> = emptyList())
+    // ★ bổ sung field "d", "q" thực tế có trong JSON (dù mapper đã ignore unknown)
     private data class SearchItem(
         val t: String? = null,
         val l: String? = null,
         val i: String? = null,
-        val c: String? = null
+        val c: String? = null,
+        val d: Long? = null,
+        val q: String? = null
     )
     private data class IndexJson(val hits: List<IndexHit> = emptyList())
     private data class IndexHit(val document: IndexDocument? = null)
@@ -195,9 +202,10 @@ class CineFreakProvider : MainAPI() {
             }
         }.distinctBy { it.url }
 
-    private suspend fun indexSearch(query: String, page: Int = 1): List<SearchResponse> {
+    // ★ thêm tham số `d` để log
+    private suspend fun indexSearch(query: String, page: Int = 1, d: Dbg? = null): List<SearchResponse> {
         val q = URLEncoder.encode(query, "UTF-8")
-        val text = app.get(
+        val resp = app.get(
             "$indexApi?q=$q&pg=$page",
             headers = mapOf(
                 "User-Agent" to userAgent,
@@ -205,8 +213,15 @@ class CineFreakProvider : MainAPI() {
                 "Origin" to mainUrl,
                 "Referer" to "$mainUrl/"
             )
-        ).text
-        return indexItems(parseJsonOrNull<IndexJson>(text))
+        )
+        val text = resp.text
+        val parsed = parseJsonOrNull<IndexJson>(text)
+        if (parsed == null) {
+            d?.log("indexSearch HTTP ${resp.code}, parse JSON thất bại, head='${text.take(150).replace('\n', ' ')}'")
+        } else {
+            d?.log("indexSearch HTTP ${resp.code}, hits=${parsed.hits.size}")
+        }
+        return indexItems(parsed)
     }
 
     private fun mapSearchItems(items: List<SearchItem>): List<SearchResponse> =
@@ -225,13 +240,12 @@ class CineFreakProvider : MainAPI() {
         }.distinctBy { it.url }
 
     /**
-     * Search API của CineFreak.
-     * Request thực tế của trình duyệt:
+     * Search API của CineFreak. Request thực tế:
      *   GET /search-api.php?q=<query>&pg=<page>
      *   Accept: application/json
      *   Referer: https://cinefreak.ch/fast-search/?q=<query>
      *   User-Agent: Chrome/134
-     * Không cần POST lấy key như code cũ (nguyên nhân search không hoạt động).
+     * Không cần POST lấy key (nguyên nhân search v11 không hoạt động).
      */
     private suspend fun searchSiteApi(
         query: String,
@@ -241,27 +255,30 @@ class CineFreakProvider : MainAPI() {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val apiUrl = "$mainUrl/search-api.php?q=$encoded&pg=$page"
 
-        // ── Cách 1: GET trực tiếp (đúng như trình duyệt) ──
+        // ── Cách 1: GET trực tiếp ──
         runCatching {
-            val text = app.get(
+            val resp = app.get(
                 apiUrl,
                 headers = mapOf(
                     "User-Agent" to userAgent,
                     "Accept" to "application/json",
                     "Accept-Language" to "en-US,en;q=0.9",
-                    "Referer" to "$mainUrl/fast-search/?q=$encoded",
-                    "X-Requested-With" to "XMLHttpRequest"
+                    "Referer" to "$mainUrl/fast-search/?q=$encoded"
                 )
-            ).text
+            )
+            val text = resp.text
+            // ★ log HTTP code + preview response để chẩn đoán Cloudflare
+            d?.log("searchSiteApi(GET) HTTP ${resp.code}, ${text.length} ký tự, head='${text.take(150).replace('\n', ' ')}'")
             val parsed = parseJsonOrNull<SearchJson>(text)
             if (parsed != null && parsed.results.isNotEmpty()) {
                 d?.log("searchSiteApi(GET) -> ${parsed.results.size} kết quả")
                 return mapSearchItems(parsed.results)
             }
-            d?.log("searchSiteApi(GET) trả ${parsed?.results?.size ?: -1} kết quả, thử fallback")
+            if (parsed == null) d?.log("searchSiteApi(GET) parse JSON thất bại")
+            else d?.log("searchSiteApi(GET) parse OK nhưng 0 kết quả")
         }.onFailure { d?.err("searchSiteApi GET", it) }
 
-        // ── Cách 2: POST lấy key, GET kèm X-CF-ST (giữ lại phòng server đổi) ──
+        // ── Cách 2: POST lấy key, GET kèm X-CF-ST (fallback) ──
         runCatching {
             val keyHeaders = mapOf(
                 "User-Agent" to userAgent,
@@ -269,18 +286,15 @@ class CineFreakProvider : MainAPI() {
                 "Referer" to "$mainUrl/fast-search/?q=$encoded",
                 "Origin" to mainUrl
             )
-            val key = parseJsonOrNull<SearchKeyJson>(
-                app.post(
-                    "$mainUrl/search-api.php",
-                    headers = keyHeaders,
-                    data = mapOf("st" to "1")
-                ).text
-            )?.k.orEmpty()
+            val keyResp = app.post(
+                "$mainUrl/search-api.php",
+                headers = keyHeaders,
+                data = mapOf("st" to "1")
+            )
+            d?.log("searchSiteApi(POST) HTTP ${keyResp.code}, head='${keyResp.text.take(150).replace('\n', ' ')}'")
+            val key = parseJsonOrNull<SearchKeyJson>(keyResp.text)?.k.orEmpty()
             if (key.isNotBlank()) {
-                val text = app.get(
-                    apiUrl,
-                    headers = keyHeaders + ("X-CF-ST" to key)
-                ).text
+                val text = app.get(apiUrl, headers = keyHeaders + ("X-CF-ST" to key)).text
                 val parsed = parseJsonOrNull<SearchJson>(text)
                 if (parsed != null && parsed.results.isNotEmpty()) {
                     d?.log("searchSiteApi(POST+GET) -> ${parsed.results.size} kết quả")
@@ -353,7 +367,7 @@ class CineFreakProvider : MainAPI() {
             d.log("cards=${items.size}")
             if (items.isEmpty()) {
                 items = runCatching {
-                    val indexed = indexSearch("*", page)
+                    val indexed = indexSearch("*", page, d)
                     d.log("indexSearch=${indexed.size}")
                     when {
                         request.name.equals("Latest Releases", true) -> indexed
@@ -387,7 +401,6 @@ class CineFreakProvider : MainAPI() {
         if (query.isBlank()) return emptyList()
         val d = Dbg("search '$query'")
         try {
-            // 1) Search API chính thức của CineFreak (đã fix)
             runCatching { searchSiteApi(query, 1, d) }
                 .onFailure { d.err("searchSiteApi", it) }
                 .getOrNull()?.takeIf { it.isNotEmpty() }?.let {
@@ -395,21 +408,19 @@ class CineFreakProvider : MainAPI() {
                     return it
                 }
 
-            // 2) Fallback: index search bên thứ ba
-            runCatching { indexSearch(query) }
+            runCatching { indexSearch(query, 1, d) }
                 .onFailure { d.err("indexSearch", it) }
                 .getOrNull()?.takeIf { it.isNotEmpty() }?.let {
                     d.log("search OK qua indexSearch: ${it.size} kết quả")
                     return it
                 }
 
-            // 3) Fallback: parse HTML trang ?s=
             val html = app.get(
                 "$mainUrl/?s=${URLEncoder.encode(query, "UTF-8")}",
                 headers = mapOf("User-Agent" to userAgent, "Referer" to "$mainUrl/")
             ).text
             val parsed = cards(html, mainUrl)
-            d.log("search qua HTML cards: ${parsed.size} kết quả")
+            d.log("search qua HTML cards: ${parsed.size} kết quả (HTML ${html.length} ký tự)")
             if (parsed.isEmpty()) d.copy("search không có kết quả")
             return parsed
         } catch (e: Throwable) {
@@ -1074,7 +1085,7 @@ class CineFreakProvider : MainAPI() {
                 imdbId = identity.imdbId
                 d.log("TMDB match: id=$tmdbId IMDb=${imdbId.ifBlank { "không có" }}")
             } else {
-                d.log("Không tìm được TMDB/Imdb ID cho '$title'${year?.let { " ($it)" } ?: ""}")
+                d.log("Không tìm được TMDB/IMDb ID cho '$title'${year?.let { " ($it)" } ?: ""}")
             }
         }
 
