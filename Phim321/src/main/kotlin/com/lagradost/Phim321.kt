@@ -4,23 +4,25 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.util.Base64
+import android.webkit.CookieManager
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import okhttp3.MediaType.Companion.toMediaType
+import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -34,10 +36,10 @@ class Phim321Plugin : Plugin() {
 }
 
 /**
- * 321Phim v2.3
- * - Bypass proxy piracya.workers.dev: trích xuất inner URL và truy cập trực tiếp CDN
- * - 3 tầng vượt hotlink protection: Native UA → HLS Accept → Browser fingerprint
- * - Phụ đề: playlist + OpenSubtitles (REST + Stremio) + SubDL
+ * 321Phim v3.0 — WebView + Cookie Injection
+ * - HTTP probe song song (giữ nguyên)
+ * - Nếu fail: WebView mở m3u8 URL → lấy cf_clearance → retry OkHttp
+ * - Fallback cuối: WebView mở trang 321movies → intercept m3u8 từ player thật
  */
 class Phim321Provider : MainAPI() {
     override var mainUrl = "https://321movies.xyz"
@@ -56,7 +58,6 @@ class Phim321Provider : MainAPI() {
         "frame", "bcine", "cinesrc", "vidgod"
     )
     private val maxStreams = 20
-
     private val subDLAPIKey = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
 
     override val mainPage = mainPageOf(
@@ -69,9 +70,7 @@ class Phim321Provider : MainAPI() {
         "/movie/upcoming" to "Phim Chiếu Rạp Sắp Tới"
     )
 
-    // =========================================================
-    // TMDB
-    // =========================================================
+    // ─────── TMDB ───────
     private val tmdbHosts = listOf("https://api.tmdb.org/3", "https://api.themoviedb.org/3")
     private var tmdbPrefer = 0
     private val tmdbLog = StringBuilder()
@@ -83,14 +82,10 @@ class Phim321Provider : MainAPI() {
             for (k in tmdbHosts.indices) {
                 val hi = (tmdbPrefer + k) % tmdbHosts.size
                 val url = "${tmdbHosts[hi]}$path${sep}language=$langCode"
-                val r = runCatching { app.get(url, headers = headers, timeout = 15L) }
-                val resp = r.getOrNull() ?: continue
+                val resp = runCatching { app.get(url, headers = headers, timeout = 15L) }.getOrNull() ?: continue
                 val body = runCatching { resp.text }.getOrDefault("")
                 val obj = runCatching { JSONObject(body) }.getOrNull()
-                if (obj != null && !obj.has("status_code")) {
-                    tmdbPrefer = hi
-                    return obj
-                }
+                if (obj != null && !obj.has("status_code")) { tmdbPrefer = hi; return obj }
                 if (obj != null && obj.optInt("status_code") == 34) return null
             }
             if (round == 0) Thread.sleep(300)
@@ -183,8 +178,8 @@ class Phim321Provider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val ref = refOf(url) ?: return null
-        val path = if (ref.tv) "/tv/${ref.id}?append_to_response=credits"
-                   else "/movie/${ref.id}?append_to_response=credits"
+        val path = if (ref.tv) "/tv/${ref.id}?append_to_response=credits,external_ids"
+                   else "/movie/${ref.id}?append_to_response=credits,external_ids"
         var d = tmdbGet(path, "vi-VN")
         if (d == null || d.optLong("id", 0L) == 0L) {
             d = tmdbGet(path, "en-US") ?: return null
@@ -196,6 +191,7 @@ class Phim321Provider : MainAPI() {
         val poster = image(d.str("poster_path"), "w500") ?: image(d.str("backdrop_path"), "w780")
         val backdrop = image(d.str("backdrop_path") ?: d.str("poster_path"), "w1280")
         val year = yearOf(if (ref.tv) d.str("first_air_date") else d.str("release_date"))
+        val imdbId = d.optJSONObject("external_ids")?.str("imdb_id").orEmpty()
         val tags = mutableListOf<String>()
         d.optJSONArray("genres")?.let { g ->
             for (i in 0 until g.length()) g.optJSONObject(i)?.str("name")?.let { tags.add(it) }
@@ -263,9 +259,7 @@ class Phim321Provider : MainAPI() {
         }
     }
 
-    // =========================================================
-    // Load Links — Direct CDN access
-    // =========================================================
+    // ─────── Load Links ───────
     private fun decodeFile(file: String?): String {
         if (file.isNullOrBlank()) return ""
         if (!file.startsWith("enc:")) return file
@@ -382,12 +376,12 @@ class Phim321Provider : MainAPI() {
         if (c1 == -1) return Verdict("dead", false, note = "DNS")
         if (c1 != 200 && c1 != 206) {
             val st = if (c1 == 401 || c1 == 403 || c1 == 429 || c1 == 0) "unknown" else "dead"
-            return Verdict(st, false, note = "HTTP $c1 ${b1.take(280)}")
+            return Verdict(st, false, note = "HTTP $c1 ${b1.take(200)}")
         }
         val head = b1.replace("\uFEFF", "").trimStart()
         if (!head.startsWith("#EXTM3U")) {
             if (Regex("^<(!doctype|html|\\?xml)", RegexOption.IGNORE_CASE).containsMatchIn(head)) {
-                return Verdict("unknown", false, note = "HTTP $c1 HTML: ${b1.take(280)}")
+                return Verdict("unknown", false, note = "HTTP $c1 HTML: ${b1.take(200)}")
             }
             return Verdict("unknown", false, note = "invalid playlist: ${b1.take(100)}")
         }
@@ -397,8 +391,7 @@ class Phim321Provider : MainAPI() {
     private fun embeddedHeaders(url: String): Map<String, String>? = runCatching {
         val raw = Regex("[?&]headers=([^&]+)").find(url)?.groupValues?.get(1)
             ?: return@runCatching null
-        val decoded = java.net.URLDecoder.decode(raw, "UTF-8")
-        val j = JSONObject(decoded)
+        val j = JSONObject(java.net.URLDecoder.decode(raw, "UTF-8"))
         val m = HashMap<String, String>()
         m["User-Agent"] = ua
         m["Referer"] = j.optString("Referer", "").ifBlank { "$mainUrl/" }
@@ -427,52 +420,8 @@ class Phim321Provider : MainAPI() {
         url.replaceRange(m.range, m.groupValues[1] + URLEncoder.encode(j.toString(), "UTF-8"))
     }.getOrNull()
 
-    private fun isProxy(url: String): Boolean =
-        url.contains(".workers.dev/") ||
-            url.contains("piracya.workers.dev") ||
-            url.contains("/m3u8-proxy/")
+    private fun isProxy(url: String) = url.contains(".workers.dev/") || url.contains("/m3u8-proxy/")
 
-    /**
-     * Danh sách Referer/Origin tiềm năng cho các CDN piracy phổ biến.
-     * Bao gồm self-referer (URL của chính CDN), Google, và các embed domain.
-     */
-    private fun possibleReferers(targetDomain: String, targetOrigin: String): List<Pair<String, String>> =
-        listOf(
-            "" to "",                                          // Không referer
-            targetDomain to targetOrigin,                      // Self-referer
-            "https://www.google.com/" to "https://www.google.com",
-            "$mainUrl/" to mainUrl,
-            "https://bcine.ru/" to "https://bcine.ru",
-            "https://cine.su/" to "https://cine.su",
-            "https://cinesrc.to/" to "https://cinesrc.to",
-            "https://player.cinesrc.to/" to "https://player.cinesrc.to",
-            "https://fluxplayer.xyz/" to "https://fluxplayer.xyz",
-            "https://vidlink.pro/" to "https://vidlink.pro",
-            "https://vidsrc.to/" to "https://vidsrc.to",
-            "https://embed.su/" to "https://embed.su"
-        )
-
-    private fun browserHeaders(referer: String?, origin: String?): Map<String, String> {
-        val h = mutableMapOf(
-            "User-Agent" to ua,
-            "Accept" to "*/*",
-            "Accept-Language" to "en-US,en;q=0.9",
-            "Sec-Fetch-Dest" to "empty",
-            "Sec-Fetch-Mode" to "cors",
-            "Sec-Fetch-Site" to "cross-site",
-            "Sec-Ch-Ua" to "\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"134\"",
-            "Sec-Ch-Ua-Mobile" to "?0",
-            "Sec-Ch-Ua-Platform" to "\"Windows\""
-        )
-        if (referer != null && referer.isNotBlank()) h["Referer"] = referer
-        if (origin != null && origin.isNotBlank()) h["Origin"] = origin
-        return h
-    }
-
-    /**
-     * Probe 1 URL: ưu tiên truy cập trực tiếp CDN (bypass proxy),
-     * thử 3 tầng: Native UA → HLS Accept → Browser fingerprint.
-     */
     private fun probeOne(
         client: OkHttpClient,
         url: String,
@@ -483,95 +432,45 @@ class Phim321Provider : MainAPI() {
         val notes = StringBuilder()
         var first: Verdict? = null
 
-        fun attempt(
-            tag: String,
-            target: String,
-            hs: Map<String, String>,
-            replaceUrl: Boolean
-        ): Verdict? {
-            var v = chain(client, target, hs)
-            // Retry 1 lần nếu lỗi mạng (code 0) không phải do block
-            if (v.state == "unknown" && v.note.startsWith("HTTP 0") && !v.note.contains("forbidden")) {
-                v = chain(client, target, hs)
-            }
+        fun attempt(tag: String, target: String, hs: Map<String, String>, replaceUrl: Boolean): Verdict? {
+            val v = chain(client, target, hs)
             if (v.state == "ok") {
-                return v.copy(
-                    note = v.note + " (" + tag + ")",
-                    url = if (replaceUrl) target else null
-                )
+                return v.copy(note = v.note + " (" + tag + ")", url = if (replaceUrl) target else null)
             }
             if (first == null) first = v
             notes.append(" | ").append(tag).append(": ").append(v.note.take(100))
             return null
         }
 
-        val inner = innerUrl(url)
-        val useInner = inner != null
-        val target = inner ?: url
+        embeddedHeaders(url)?.let { attempt("emb", url, it, false)?.let { v -> return v } }
+        attempt("site", url, setA, false)?.let { return it }
+        cleanProxyUrl(url)?.let { attempt("sạch", it, setA, true)?.let { v -> return v } }
 
-        // Lấy domain của CDN đích (để dùng self-referer)
-        val targetDomain = runCatching {
-            URI(target).let { "${it.scheme}://${it.host}/" }
-        }.getOrDefault("")
-        val targetOrigin = runCatching {
-            URI(target).let { "${it.scheme}://${it.host}" }
-        }.getOrDefault("")
-
-        // ───── TẦNG 1: Native Player UA (thường được whitelist) ─────
-        val nativeUAs = listOf(
-            "AppleCoreMedia/1.0.0.15E148 (iPhone; U; CPU OS 11_3 like Mac OS X; en_us)",
-            "Lavf/58.12.100",
-            "VLC/3.0.16 LibVLC/3.0.16",
-            "ExoPlayerLib/2.18.1",
-            "stagefright/1.2 (Linux;Android 11)"
-        )
-        for (nua in nativeUAs) {
-            attempt(
-                "native(${nua.substringBefore("/")})",
-                target,
-                mapOf("User-Agent" to nua, "Accept" to "*/*"),
-                useInner
-            )?.let { return it }
-        }
-
-        // ───── TẦNG 2: HLS Accept + 12 Referer ─────
-        val hlsAccept = "application/vnd.apple.mpegurl, application/x-mpegURL, */*"
-        for ((ref, org) in possibleReferers(targetDomain, targetOrigin)) {
-            val h = mutableMapOf(
-                "User-Agent" to ua,
-                "Accept" to hlsAccept,
-                "Accept-Language" to "en-US,en;q=0.9"
-            )
-            if (ref.isNotBlank()) h["Referer"] = ref
-            if (org.isNotBlank()) h["Origin"] = org
-            val tag = "hls(" + ref.ifBlank { "no-ref" }.take(25) + ")"
-            attempt(tag, target, h, useInner)?.let { return it }
-        }
-
-        // ───── TẦNG 3: Full browser fingerprint ─────
-        val topReferers = possibleReferers(targetDomain, targetOrigin).take(5)
-        for ((ref, org) in topReferers) {
-            val h = browserHeaders(ref.ifBlank { null }, org.ifBlank { null })
-            attempt("browser(" + ref.ifBlank { "no-ref" }.take(20) + ")", target, h, useInner)?.let { return it }
-        }
-
-        // ───── TẦNG 4: Proxy URL fallback (nếu có) ─────
-        if (inner != null) {
-            embeddedHeaders(url)?.let { emb ->
-                attempt("emb", url, emb, false)?.let { return it }
+        val emb = embeddedHeaders(url)
+        var inner = innerUrl(url)
+        var depth = 0
+        while (inner != null && depth < 3) {
+            if (emb != null) {
+                attempt("gốc$depth", inner, emb, true)?.let { return it }
+            } else {
+                val origin = runCatching { URI(inner).let { "${it.scheme}://${it.host}" } }.getOrDefault(mainUrl)
+                for (e in listOf(
+                    mapOf("Referer" to "$mainUrl/", "Origin" to mainUrl, "User-Agent" to ua),
+                    mapOf("Referer" to inner, "Origin" to origin, "User-Agent" to ua),
+                    mapOf("Referer" to origin, "Origin" to origin, "User-Agent" to ua)
+                )) {
+                    attempt("gốc$depth+variant", inner, e, true)?.let { return it }
+                }
             }
-            attempt("proxy-site", url, setA, false)?.let { return it }
-            cleanProxyUrl(url)?.let { cu ->
-                attempt("proxy-clean", cu, setA, true)?.let { return it }
-            }
+            inner = innerUrl(inner); depth++
         }
 
-        // ───── TẦNG 5: Minimal fallback ─────
-        attempt("min-target", target, mapOf("User-Agent" to ua), useInner)?.let { return it }
+        if (!isProxy(url) && emb == null) {
+            for (e in extra) attempt("ref=" + (e["Referer"] ?: ""), url, e, false)?.let { return it }
+        }
         attempt("trống", url, setB, false)?.let { return it }
-
-        val f = first ?: return Verdict("unknown", false, note = "no verdict")
-        return f.copy(note = notes.toString().drop(3).ifBlank { f.note })
+        return (first ?: Verdict("unknown", false, note = "no verdict"))
+            .copy(note = notes.toString().drop(3).ifBlank { first?.note ?: "" })
     }
 
     private fun probeAll(
@@ -582,7 +481,7 @@ class Phim321Provider : MainAPI() {
     ): List<Verdict> {
         if (cands.isEmpty()) return emptyList()
         val client = app.baseClient.newBuilder()
-            .callTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
         val pool = Executors.newFixedThreadPool(minOf(cands.size, 8))
@@ -591,11 +490,101 @@ class Phim321Provider : MainAPI() {
                 pool.submit(Callable { probeOne(client, c.url, setA, setB, extra) })
             }
             fs.map { f ->
-                runCatching { f.get(90, TimeUnit.SECONDS) }
+                runCatching { f.get(70, TimeUnit.SECONDS) }
                     .getOrDefault(Verdict("unknown", false, note = "quá thời gian"))
             }
         } finally {
             pool.shutdownNow()
+        }
+    }
+
+    // ═══════════ WEBVIEW COOKIE INJECTION — HƯỚNG TIẾP CẬN MỚI ═══════════
+    /**
+     * Cache cookie theo host để tránh mở WebView nhiều lần cho cùng một CDN.
+     */
+    private val webviewCookieCache = ConcurrentHashMap<String, String>()
+
+    /**
+     * Mở URL m3u8 trong WebView ẩn để Cloudflare chạy JS challenge,
+     * sau đó trả về cookie (bao gồm cf_clearance) từ CookieManager.
+     */
+    private suspend fun getCookieViaWebView(url: String, log: StringBuilder): String? {
+        val host = runCatching { URI(url).host }.getOrNull() ?: return null
+        webviewCookieCache[host]?.let { return it }
+
+        log.append("  [webview] Mở WebView cho host=$host\n")
+        return try {
+            val resolver = WebViewResolver(
+                interceptUrl = Regex("__phim321_never_match__"),
+                additionalUrls = emptyList(),
+                userAgent = null,
+                useOkhttp = false,
+                script = null,
+                scriptCallback = null,
+                timeout = 12_000L
+            )
+            runCatching {
+                resolver.resolveUsingWebView(
+                    Request.Builder().url(url).header("User-Agent", ua).build()
+                )
+            }
+            delay(2_000L)
+            val cookie = runCatching {
+                CookieManager.getInstance().getCookie(url)
+            }.getOrNull()
+            if (!cookie.isNullOrBlank()) {
+                webviewCookieCache[host] = cookie
+                log.append("  [webview] Cookie: ${cookie.take(80)}...\n")
+                cookie
+            } else {
+                log.append("  [webview] CookieManager rỗng\n")
+                null
+            }
+        } catch (e: Throwable) {
+            log.append("  [webview] Lỗi: ${e.javaClass.simpleName}: ${e.message?.take(100)}\n")
+            null
+        }
+    }
+
+    /**
+     * Mở trang 321movies/movie/XXX trong WebView, để player JS tự load video,
+     * rồi bắt request .m3u8 đầu tiên từ player.
+     */
+    private suspend fun interceptM3u8FromPlayer(pageUrl: String, log: StringBuilder): String? {
+        log.append("  [webview] Intercept player tại $pageUrl\n")
+        return try {
+            val resolver = WebViewResolver(
+                interceptUrl = Regex("""(?i)\.m3u8(\?|$)"""),
+                additionalUrls = emptyList(),
+                userAgent = null,
+                useOkhttp = false,
+                script = """
+                    (function() {
+                        setTimeout(function() {
+                            var btns = document.querySelectorAll('button, [class*=play], [class*=Play], [class*=server]');
+                            for (var i = 0; i < btns.length; i++) {
+                                try { btns[i].click(); } catch(e) {}
+                            }
+                        }, 3000);
+                    })();
+                """.trimIndent(),
+                scriptCallback = null,
+                timeout = 45_000L
+            )
+            val (req, _) = resolver.resolveUsingWebView(
+                Request.Builder().url(pageUrl).header("User-Agent", ua).build()
+            )
+            val m3u8 = req?.url?.toString()
+            if (m3u8 != null && m3u8.contains(".m3u8", true)) {
+                log.append("  [webview] Bắt được m3u8: ${m3u8.take(150)}\n")
+                m3u8
+            } else {
+                log.append("  [webview] Không bắt được m3u8\n")
+                null
+            }
+        } catch (e: Throwable) {
+            log.append("  [webview] Intercept lỗi: ${e.javaClass.simpleName}: ${e.message?.take(100)}\n")
+            null
         }
     }
 
@@ -619,12 +608,11 @@ class Phim321Provider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val log = StringBuilder("321Phim loadLinks (v2.3 direct mode)\ndata=$data\n")
+        val log = StringBuilder("321Phim loadLinks (v3.0 WebView mode)\ndata=$data\n")
         var found = false
         var verified = 0
         try {
-            val ref = refOf(data)
-            if (ref == null) {
+            val ref = refOf(data) ?: run {
                 log.append("URL không nhận ra\n")
                 return false
             }
@@ -660,8 +648,7 @@ class Phim321Provider : MainAPI() {
                     val fam = s.optString("provider", "other").removePrefix("sourcepack-")
                     cands.add(
                         Cand(
-                            url = real,
-                            family = fam,
+                            url = real, family = fam,
                             label = s.optString("label", ""),
                             declared = s.optString("type", ""),
                             rank = preferred.indexOf(fam).let { if (it < 0) 50 else it }
@@ -678,23 +665,91 @@ class Phim321Provider : MainAPI() {
 
                 val ok = mutableListOf<Pair<Cand, Verdict>>()
                 val unknown = mutableListOf<Pair<Cand, Verdict>>()
+                val failed = mutableListOf<Cand>()
 
                 cands.forEachIndexed { i, c ->
                     val v = verdicts[i]
                     log.append("  [").append(v.state).append("] ")
                         .append(c.family).append(" | ").append(c.label).append('\n')
-                        .append("     url=").append((v.url ?: c.url).take(180)).append('\n')
-                        .append("     log=").append(v.note.take(280)).append('\n')
-                    if (v.state == "ok") ok.add(c to v)
-                    else if (v.state == "unknown") unknown.add(c to v)
+                        .append("     ").append(v.note.take(220)).append('\n')
+                    when (v.state) {
+                        "ok" -> ok.add(c to v)
+                        "unknown" -> unknown.add(c to v)
+                        else -> failed.add(c)
+                    }
+                    if (v.state != "ok") failed.add(c)
                 }
 
+                // ══ PHASE 2: WebView Cookie Injection ══
+                if (ok.isEmpty()) {
+                    log.append("\n── PHASE 2: WebView Cookie Injection ──\n")
+                    val triedHosts = mutableSetOf<String>()
+                    val probeClient = app.baseClient.newBuilder()
+                        .callTimeout(10, TimeUnit.SECONDS)
+                        .followRedirects(true)
+                        .build()
+
+                    // Bước 2a: Lấy cookie từ WebView cho từng CDN host
+                    for (c in cands) {
+                        val targetUrl = innerUrl(c.url) ?: c.url
+                        val host = runCatching { URI(targetUrl).host }.getOrNull() ?: continue
+                        if (!triedHosts.add(host)) continue
+                        getCookieViaWebView(targetUrl, log)
+                    }
+
+                    // Bước 2b: Retry chain với cookie
+                    for (c in cands) {
+                        val targetUrl = innerUrl(c.url) ?: c.url
+                        val host = runCatching { URI(targetUrl).host }.getOrNull() ?: continue
+                        val cookie = webviewCookieCache[host] ?: continue
+                        val hs = mapOf(
+                            "Cookie" to cookie,
+                            "User-Agent" to ua,
+                            "Referer" to "https://$host/",
+                            "Accept" to "*/*",
+                            "Accept-Language" to "en-US,en;q=0.9"
+                        )
+                        val v = chain(probeClient, targetUrl, hs)
+                        log.append("  [cookie] ${c.family} -> ${v.state}: ${v.note.take(100)}\n")
+                        if (v.state == "ok") {
+                            ok.add(c to v.copy(url = targetUrl, headers = hs))
+                        }
+                    }
+                }
+
+                // ══ PHASE 3: Intercept player on 321movies page ══
+                if (ok.isEmpty()) {
+                    log.append("\n── PHASE 3: Intercept player WebView ──\n")
+                    val pagePath = if (ref.tv && ref.season != null && ref.episode != null)
+                        "$mainUrl/tv/${ref.id}/${ref.season}/${ref.episode}"
+                    else if (ref.tv) "$mainUrl/tv/${ref.id}"
+                    else "$mainUrl/movie/${ref.id}"
+                    val m3u8 = interceptM3u8FromPlayer(pagePath, log)
+                    if (m3u8 != null) {
+                        val host = runCatching { URI(m3u8).host }.getOrNull().orEmpty()
+                        val cookie = CookieManager.getInstance().getCookie(m3u8).orEmpty()
+                        val hs = mutableMapOf(
+                            "User-Agent" to ua,
+                            "Referer" to "https://$host/",
+                            "Accept" to "*/*"
+                        )
+                        if (cookie.isNotBlank()) {
+                            hs["Cookie"] = cookie
+                            webviewCookieCache[host] = cookie
+                        }
+                        ok.add(
+                            Cand(m3u8, "Player", "Player (WebView)", "hls", 0)
+                                to Verdict("ok", true, hs, "player-intercepted", m3u8)
+                        )
+                    }
+                }
+
+                // Sắp xếp và emit
                 val order = Comparator<Pair<Cand, Verdict>> { a, b ->
                     val ha = heightOf(a.first.label).let { if (it == 0) 500 else it }
                     val hb = heightOf(b.first.label).let { if (it == 0) 500 else it }
                     if (ha != hb) hb.compareTo(ha) else a.first.rank.compareTo(b.first.rank)
                 }
-
                 verified = ok.size
                 ok.sortWith(order)
                 unknown.sortWith(order)
@@ -710,28 +765,19 @@ class Phim321Provider : MainAPI() {
                     val label = c.label
                         .replace(Regex("\\bauto\\b", RegexOption.IGNORE_CASE), "")
                         .replace(Regex("\\s*\\|\\s*"), " · ")
-                        .replace(Regex("\\s+"), " ")
-                        .trim()
-                        .ifBlank { fam }
-                    var disp = label + if (unverified) " (có thể không phát)" else ""
+                        .replace(Regex("\\s+"), " ").trim().ifBlank { fam }
+                    var disp = label + if (unverified) " (chưa xác minh)" else ""
                     val n = (names[disp] ?: 0) + 1
                     names[disp] = n
                     if (n > 1) disp += " #$n"
 
                     val isM3u8 = if (v.state == "ok") v.m3u8
                                  else c.declared.equals("hls", true)
-
-                    val finalHeaders = mergeHeaders(
-                        headers,
-                        v.headers,
-                        embeddedHeaders(c.url)
-                    )
+                    val finalHeaders = mergeHeaders(headers, v.headers, embeddedHeaders(c.url))
 
                     callback(
                         newExtractorLink(
-                            name,
-                            disp,
-                            v.url ?: c.url,
+                            name, disp, v.url ?: c.url,
                             if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
                         ) {
                             this.referer = finalHeaders["Referer"] ?: "$mainUrl/"
@@ -757,18 +803,13 @@ class Phim321Provider : MainAPI() {
         }
     }
 
-    // =========================================================
-    // Phụ đề
-    // =========================================================
+    // ─────── Phụ đề ───────
     private fun appendSubExtFragment(url: String, hint: String = "srt"): String {
         val lower = url.lowercase()
         if (lower.contains(".srt") || lower.contains(".vtt") ||
             lower.contains(".ass") || lower.contains(".ssa")) return url
         val ext = when (hint.lowercase()) {
-            "vtt", "webvtt" -> "vtt"
-            "ass" -> "ass"
-            "ssa" -> "ssa"
-            else -> "srt"
+            "vtt", "webvtt" -> "vtt"; "ass" -> "ass"; "ssa" -> "ssa"; else -> "srt"
         }
         return "$url#file.$ext"
     }
@@ -785,11 +826,7 @@ class Phim321Provider : MainAPI() {
         if (imdbId.isBlank() || !imdbId.startsWith("tt")) return
         val cleanId = imdbId.removePrefix("tt").trimStart('0')
         if (cleanId.isBlank()) return
-
-        val headers = mapOf(
-            "User-Agent" to "trailers.to-UA",
-            "X-User-Agent" to "trailers.to-UA"
-        )
+        val headers = mapOf("User-Agent" to "trailers.to-UA", "X-User-Agent" to "trailers.to-UA")
         for ((langCode, fallback) in listOf("vie" to "Tiếng Việt", "eng" to "English")) {
             runCatching {
                 val url = "https://rest.opensubtitles.org/search/imdbid-$cleanId/sublanguageid-$langCode"
@@ -797,9 +834,7 @@ class Phim321Provider : MainAPI() {
                 if (!text.startsWith("[")) return@runCatching
                 val arr = JSONArray(text)
                 val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-                    .sortedBy {
-                        if (it.optString("SubFormat", "").lowercase() in listOf("srt", "vtt")) 0 else 1
-                    }
+                    .sortedBy { if (it.optString("SubFormat").lowercase() in listOf("srt","vtt")) 0 else 1 }
                 for (item in items.take(4)) {
                     val raw = item.optString("SubDownloadLink", "").trim()
                     if (!raw.startsWith("http")) continue
@@ -807,30 +842,29 @@ class Phim321Provider : MainAPI() {
                         .replace("/filead/", "/subencoding-utf8/filead/")
                         .replace("/file/", "/subencoding-utf8/file/")
                         .removeSuffix(".gz")
-                    val label = "${item.optString("LanguageName", fallback)} • OpenSubtitles"
-                    callback(SubtitleFile(label, appendSubExtFragment(direct, item.optString("SubFormat", "srt"))))
+                    callback(SubtitleFile(
+                        "${item.optString("LanguageName", fallback)} • OpenSubtitles",
+                        appendSubExtFragment(direct, item.optString("SubFormat", "srt"))
+                    ))
                 }
             }
         }
-
         runCatching {
             val url = "https://opensubtitles-v3.strem.io/subtitles/movie/$imdbId.json"
             val text = app.get(url, headers = mapOf("User-Agent" to ua), timeout = 8L).text.trim()
             if (!text.startsWith("{")) return@runCatching
             val arr = JSONObject(text).optJSONArray("subtitles") ?: return@runCatching
-            var vi = 0
-            var en = 0
+            var vi = 0; var en = 0
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val subUrl = item.optString("url", "").trim()
                 if (!subUrl.startsWith("http")) continue
-                val lang = item.optString("lang", "").lowercase()
-                when {
-                    lang == "vie" || lang == "vi" -> {
+                when (val lang = item.optString("lang", "").lowercase()) {
+                    "vie", "vi" -> {
                         if (vi >= 3) continue; vi++
                         callback(SubtitleFile("Tiếng Việt • OpenSub-V3", appendSubExtFragment(subUrl)))
                     }
-                    lang == "eng" || lang == "en" -> {
+                    "eng", "en" -> {
                         if (en >= 3) continue; en++
                         callback(SubtitleFile("English • OpenSub-V3", appendSubExtFragment(subUrl)))
                     }
@@ -844,11 +878,11 @@ class Phim321Provider : MainAPI() {
         callback: (SubtitleFile) -> Unit
     ) {
         if (subDLAPIKey.isBlank()) return
-        val encodedKey = URLEncoder.encode(subDLAPIKey, "UTF-8")
+        val enc = URLEncoder.encode(subDLAPIKey, "UTF-8")
         for (type in listOf("movie", "tv")) {
             runCatching {
                 val url = "https://api.subdl.com/api/v1/subtitles" +
-                    "?api_key=$encodedKey&tmdb_id=$tmdbId&type=$type&languages=VI,EN"
+                    "?api_key=$enc&tmdb_id=$tmdbId&type=$type&languages=VI,EN"
                 val resp = app.get(
                     url,
                     headers = mapOf("User-Agent" to ua, "Accept" to "application/json"),
@@ -887,8 +921,7 @@ class Phim321Provider : MainAPI() {
                     val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("321Phim log", text.take(60000)))
                     android.widget.Toast.makeText(
-                        act,
-                        "Đã chép log 321Phim vào clipboard",
+                        act, "Đã chép log 321Phim vào clipboard",
                         android.widget.Toast.LENGTH_SHORT
                     ).show()
                 }
