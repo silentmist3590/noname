@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 cloudstream {
     description = "NgonTV movie and series provider. Uses embedded playback hosts when available."
