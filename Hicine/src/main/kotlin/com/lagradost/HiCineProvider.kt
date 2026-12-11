@@ -288,18 +288,26 @@ class HiCineProvider : MainAPI() {
         return runCatching { JSONObject(txt) }.getOrNull()
     }
 
-    private fun httpHeadOk(url: String, referer: String = ""): Boolean {
+    /**
+     * @return 1 nếu HTTP 2xx và không phải HTML; -1 nếu trả về trang HTML; 0 nếu lỗi mạng/non-2xx.
+     */
+    private fun httpHeadStatus(url: String, referer: String = ""): Int {
         for (client in httpClients.take(2)) {
-            val ok = runCatching {
+            val status = runCatching {
                 val rb = Request.Builder().url(url).head().header("User-Agent", ua)
                 if (referer.isNotBlank()) rb.header("Referer", referer)
                 client.newCall(rb.build()).execute().use { resp ->
-                    resp.code in 200..299
+                    val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                    when {
+                        ct.contains("text/html") || ct.contains("application/xhtml") -> -1
+                        resp.code in 200..299 -> 1
+                        else -> 0
+                    }
                 }
             }.getOrNull()
-            if (ok == true) return true
+            if (status != null && status != 0) return status
         }
-        return false
+        return 0
     }
 
     private fun resolveRedirectLocation(url: String, referer: String = "$HICINE_HELP_ORIGIN/"): String? {
@@ -1548,9 +1556,10 @@ class HiCineProvider : MainAPI() {
                 rawLoc
             }
             if (!finalUrl.startsWith("http", ignoreCase = true)) return@amap null
-            // Kiểm tra HEAD nhanh (không tải body) để chắc chắn link sống
-            val alive = httpHeadOk(finalUrl)
-            if (!alive && ot.optKind != "direct") return@amap null
+            // Kiểm tra HEAD nhanh (không tải body) để chắc chắn link sống & không phải trang HTML
+            val headState = httpHeadStatus(finalUrl)
+            if (headState < 0) return@amap null
+            if (headState == 0 && ot.optKind != "direct") return@amap null
 
             val srvName = when (ot.optId) {
                 "fsl" -> "FSL"
