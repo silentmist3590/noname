@@ -974,7 +974,7 @@ class NgonTVProvider : MainAPI() {
         "/phim-chieu-rap-c18.html" to "Phim Chiếu Rạp",
         "/phim-hoat-hinh-c7.html" to "Phim Hoạt Hình",
         "/phim-hanh-dong-c3.html" to "Hành Động",
-        "/phim-tam-ly-tinh-cam-c5.html" to "Tâm Lý - Tình Cảm",
+        "/phim-18-c17.html" to "Phim 18",
         "/phim-kinh-di-c9.html" to "Kinh Dị",
         "/phim-co-trang-c14.html" to "Cổ Trang"
     )
