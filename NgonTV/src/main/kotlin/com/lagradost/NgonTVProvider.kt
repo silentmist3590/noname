@@ -147,49 +147,36 @@ class NgonTVProvider : MainAPI() {
      * NgonTV hiện cung cấp các mục phim trên trang chủ; chưa giả định URL phân trang
      * vì cấu trúc phân trang chưa được xác nhận từ HTML/HAR đã cung cấp.
      */
+    override val mainPage = mainPageOf(
+        "/tuy-chon/phim-hot.html?ft=ho&ho=1" to "Phim Hot",
+        "/tuy-chon/phim-moi.html?ft=ne&ne=1" to "Phim Mới",
+        "/tuy-chon/phim-le.html?ft=ty&ty=1" to "Phim Lẻ",
+        "/tuy-chon/phim-bo.html?ft=ty&ty=2" to "Phim Bộ",
+        "/phim-chieu-rap-c18.html" to "Phim Chiếu Rạp",
+        "/phim-hoat-hinh-c7.html" to "Phim Hoạt Hình",
+        "/phim-hanh-dong-c3.html" to "Hành Động",
+        "/phim-18-c17.html" to "Phim 18",
+        "/phim-kinh-di-c9.html" to "Kinh Dị",
+        "/phim-co-trang-c14.html" to "Cổ Trang"
+    )
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
+        val basePath = request.data.trim()
+        val sep = if (basePath.contains("?")) "&" else "?"
+        val url = if (page <= 1) "$mainUrl$basePath" else "$mainUrl$basePath${sep}page=$page"
 
-        // Do not send the AJAX header on normal page requests.
-        val res = try {
-            fetch("$mainUrl/")
+        return try {
+            val html = fetchHtml(url, "$mainUrl/")
+            val doc = Jsoup.parse(html, url)
+            val list = parseCards(doc)
+            val hasNext = doc.selectFirst("ul.Pager li.page a[href*='page=${page + 1}']") != null ||
+                doc.selectFirst("ul.Pager li.next:not(.hidden) a") != null
+            ClipboardLogger.logAndCopy("getMainPage", "${request.name} (p=$page) -> ${list.size} phim, hasNext=$hasNext")
+            newHomePageResponse(request.name, list, hasNext = hasNext)
         } catch (e: Exception) {
-            Log.d(TAG, "lỗi tải trang chủ: ${e.javaClass.simpleName} ${e.message}")
-            return newHomePageResponse(emptyList(), hasNext = false)
+            if (e is java.util.concurrent.CancellationException) throw e
+            ClipboardLogger.logAndCopy("getMainPage Error", "${request.name} p=$page: ${e.message}")
+            newHomePageResponse(request.name, emptyList(), hasNext = false)
         }
-        val doc = res.document
-        // NgonTV uses links such as /slug-f30510.html. Parse those links directly so
-        // minor changes to the site's card CSS do not break the home page.
-        val items = doc.select("a[href]").mapNotNull { link ->
-            val rawHref = link.attr("href").trim()
-            val href = link.attr("abs:href").ifBlank { absolute(rawHref) ?: "" }
-            if (href.isBlank() || !Regex("-f\\d+\\.html(?:[?#].*)?$", RegexOption.IGNORE_CASE).containsMatchIn(href)) {
-                return@mapNotNull null
-            }
-            val title = link.attr("title").ifBlank { link.text().trim() }
-                .ifBlank { link.selectFirst("img")?.attr("alt")?.trim().orEmpty() }
-            if (title.isBlank()) return@mapNotNull null
-            val image = link.selectFirst("img") ?: link.parent()?.selectFirst("img")
-                ?: link.parent()?.parent()?.selectFirst("img")
-            val poster = image?.let {
-                absolute(it.attr("data-src").ifBlank { it.attr("data-original").ifBlank { it.attr("src") } })
-            }
-            FilmItem(title, href.substringBefore('#'), poster)
-        }.distinctBy { it.url }
-
-        val responses = items.map { item ->
-            newMovieSearchResponse(item.title, item.url, TvType.Movie) {
-                posterUrl = item.poster
-            }
-        }
-
-        if (responses.isEmpty()) {
-            return newHomePageResponse(emptyList(), hasNext = false)
-        }
-
-        val homePage = mutableListOf<HomePageList>()
-        if (responses.isNotEmpty()) homePage.add(HomePageList("Phim Hot / Phim mới", responses))
-        return newHomePageResponse(homePage, hasNext = false)
     }
 
     private suspend fun searchItems(query: String): List<FilmItem> {
