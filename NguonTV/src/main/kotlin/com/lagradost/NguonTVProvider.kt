@@ -1075,7 +1075,7 @@ class NguontvProvider : MainAPI() {
         val isSeries = epText.isNotBlank() && !epText.equals("Full", ignoreCase = true)
 
         return if (isSeries) {
-            newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+            newAnimeSearchResponse(title, url, TvType.TvSeries) {
                 this.posterUrl = poster
                 this.year = year
                 if (currentEp != null) addSub(currentEp)
