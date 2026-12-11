@@ -1,9 +1,14 @@
-version = 31
-
+// Nguontv/build.gradle.kts
 cloudstream {
-    description = "NguonTV movie and series provider. Phụ đề Việt/Anh, tự động đổi chất lượng theo mạng. VPN may be needed for some titles."
-    authors = listOf("Local build")
-    status = 1
-    tvTypes = listOf("Movie", "TvSeries", "Anime", "Cartoon")
     language = "vi"
+    description = "NguonTV (nguontv.biz) - Phim Lẻ, Phim Bộ, Phim Chiếu Rạp, Hoạt Hình & Auto-Copy Debug Logs"
+    authors = listOf("TJ-Plugins")
+    status = 1
+    version = 1
+    tvTypes = listOf("Movie", "TvSeries", "Anime")
+    iconUrl = "https://m3.ngontv.com/media/images/3/favicon.png"
+}
+
+android {
+    namespace = "com.lagradost"
 }
