@@ -1,517 +1,1007 @@
-package com.hicine
+package com.lagradost
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
-import android.util.Log
-import android.widget.Toast
-import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import android.os.SystemClock
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.*
-import java.net.URLEncoder
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.newExtractorLink
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URI
 import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipInputStream
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+private const val HICINE_HELP_ORIGIN = "https://hicine.help"
+private const val HICINE_SBS_API = "https://api.hicine.sbs"
+private const val HICINE_SBS_STORAGE = "https://storage.hicine.sbs"
+private const val HICINE_PLACEHOLDER = "https://placehold.co/400x600.png?text=HiCine"
+private const val HICINE_DEFAULT_SUBDL_KEY = ""
+
+private fun rethrowIfCancellationHi(t: Throwable) {
+    var cur: Throwable? = t
+    while (cur != null) {
+        if (cur.javaClass.name.endsWith("CancellationException")) {
+            throw t
+        }
+        cur = cur.cause
+    }
+}
 
 /**
- * HiCine v1 - port của plugin SkyStream "HiCine" (TJ-Plugins).
- *
- * API: https://api.hicine.sbs/api/<collection>?offset=&limit=
- * Link: worker  /api/links?vcloud=..  ->  {tokens:{fsl:{ts,sig},..}}  ->  <worker>/go?type=..&vcloud=..&ts=..&sig=..
- * (player tự theo 302 tới file thật). Mọi lỗi được copy log vào clipboard.
+ * IPv4-first + DoH (1.1.1.1 / 8.8.8.8) DNS resolver for HiCine on Android 7-15.
  */
+private object HiCineDns {
+    private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+    private const val TTL_MS = 300_000L
+
+    private val dohClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+
+    val ipv4SystemFirst: Dns = Dns { hostname -> lookup(hostname, preferDohFirst = false) }
+    val dohFirst: Dns = Dns { hostname -> lookup(hostname, preferDohFirst = true) }
+
+    private fun isIpLiteral(host: String): Boolean =
+        host.all { it.isDigit() || it == '.' } || host.contains(':')
+
+    private fun isUsableIpv4(addr: InetAddress): Boolean =
+        addr is Inet4Address && !addr.isLoopbackAddress && !addr.isAnyLocalAddress
+
+    private fun lookup(hostname: String, preferDohFirst: Boolean): List<InetAddress> {
+        if (isIpLiteral(hostname)) return Dns.SYSTEM.lookup(hostname)
+        val now = System.currentTimeMillis()
+        if (!preferDohFirst) {
+            cache[hostname]?.let { (ts, list) ->
+                if (now - ts < TTL_MS && list.isNotEmpty()) return list
+            }
+        }
+        if (preferDohFirst) {
+            val doh = queryDoh(hostname)
+            if (doh.isNotEmpty()) {
+                cache[hostname] = now to doh
+                return doh
+            }
+        }
+        val sysAll = runCatching { Dns.SYSTEM.lookup(hostname) }.getOrNull().orEmpty()
+        val sysV4 = sysAll.filter { isUsableIpv4(it) }
+        if (sysV4.isNotEmpty() && !preferDohFirst) {
+            cache[hostname] = now to sysV4
+            return sysV4
+        }
+        if (!preferDohFirst) {
+            val doh = queryDoh(hostname)
+            if (doh.isNotEmpty()) {
+                cache[hostname] = now to doh
+                return doh
+            }
+        }
+        if (sysV4.isNotEmpty()) return sysV4
+        if (sysAll.isNotEmpty()) return sysAll
+        throw UnknownHostException("DNS failed: $hostname")
+    }
+
+    private fun queryDoh(hostname: String): List<InetAddress> {
+        val encoded = URLEncoder.encode(hostname, "UTF-8")
+        val endpoints = listOf(
+            "https://1.1.1.1/dns-query?name=$encoded&type=A",
+            "https://8.8.8.8/resolve?name=$encoded&type=A",
+            "https://dns.google/resolve?name=$encoded&type=A"
+        )
+        for (ep in endpoints) {
+            val addrs = runCatching {
+                val req = Request.Builder().url(ep).header("Accept", "application/dns-json").build()
+                dohClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use emptyList<InetAddress>()
+                    val json = JSONObject(resp.body?.string().orEmpty())
+                    val ans = json.optJSONArray("Answer") ?: return@use emptyList<InetAddress>()
+                    val out = ArrayList<InetAddress>(ans.length())
+                    for (i in 0 until ans.length()) {
+                        val item = ans.optJSONObject(i) ?: continue
+                        if (item.optInt("type", 0) != 1) continue
+                        val ip = item.optString("data").trim()
+                        if (ip.isEmpty()) continue
+                        val addr = InetAddress.getByName(ip)
+                        if (isUsableIpv4(addr)) out.add(addr)
+                    }
+                    out
+                }
+            }.getOrNull().orEmpty()
+            if (addrs.isNotEmpty()) return addrs
+        }
+        return emptyList()
+    }
+}
+
 class HiCineProvider : MainAPI() {
-    override var mainUrl = "https://api.hicine.sbs"
+    override var mainUrl = HICINE_HELP_ORIGIN
     override var name = "HiCine"
     override var lang = "en"
     override val hasMainPage = true
+    override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
 
-    companion object {
-        const val VERSION = 1
-        const val UA =
-            "Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
-        const val TMDB_KEY = "e716f19ab4d25edc5247239a8f3494f8"
-        const val SUBDL_API_KEY = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
-        const val PAGE = 18
-        val SKIP_SERVERS = setOf("ten", "gofile")
-        val SERVER_PREF = listOf("fsl", "server1", "fsl2", "pixel")
-        val SERVER_LABEL = mapOf(
-            "fsl" to "FSL", "fsl2" to "FSL v2", "pixel" to "PixelDrain",
-            "server1" to "Server 1", "gofile" to "Gofile", "ten" to "10Gbps"
-        )
-    }
+    private val ua =
+        "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-    private val mapper = jacksonObjectMapper()
-    private var lastCopy = 0L
-
-    // ---------------------------------------------------------------- debug
-    private inner class Dbg(private val tag: String) {
-        private val sb = StringBuilder()
-        private val t0 = System.currentTimeMillis()
-        fun log(msg: String) {
-            val line = "[${System.currentTimeMillis() - t0}ms] $msg"
-            synchronized(sb) { sb.append(line).append('\n') }
-            Log.d("HiCine", line)
-        }
-
-        fun err(msg: String, e: Throwable?) {
-            log("LỖI $msg: ${e?.javaClass?.simpleName}: ${e?.message}")
-            Log.e("HiCine", msg, e)
-        }
-
-        fun copy(reason: String) {
-            val now = System.currentTimeMillis()
-            if (now - lastCopy < 3000) return
-            lastCopy = now
-            val text = synchronized(sb) {
-                "HiCine v$VERSION | $tag | $reason\n" +
-                    "Android ${android.os.Build.VERSION.RELEASE} | ${android.os.Build.MODEL}\n" + sb.toString()
-            }
-            try {
-                val act = CommonActivity.activity ?: return
-                act.runOnUiThread {
-                    try {
-                        val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("HiCine log", text))
-                        Toast.makeText(act, "HiCine: đã copy log lỗi ($reason)", Toast.LENGTH_LONG).show()
-                    } catch (_: Throwable) {
-                    }
-                }
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------- collections
-    private class Col(val path: String, val type: TvType)
-
-    private val cols = mapOf(
-        "bolly_movies" to Col("bollywood_movies", TvType.Movie),
-        "bolly_series" to Col("bollywood_series", TvType.TvSeries),
-        "movies" to Col("hollywood_movies", TvType.Movie),
-        "series" to Col("hollywood_series", TvType.TvSeries),
-        "anime" to Col("anime", TvType.Anime)
+    private val tmdbHosts = listOf(
+        "https://tmdb-proxy.silentmist3590.workers.dev/3",
+        "https://api.tmdb.org/3",
+        "https://api.themoviedb.org/3"
     )
-    private val pathToCt: Map<String, String> =
-        cols.entries.associate { it.value.path to it.key } + mapOf("movies" to "movies", "series" to "series")
+
+    @Volatile
+    private var tmdbPrefer = 0
+
+    private val tmdbKeys = listOf(
+        "e716f19ab4d25edc5247239a8f3494f8",
+        "c3d997893bf55c01f39f821b53781547",
+        "439c478a771f35c05022f9feabcca01c"
+    )
+
+    private val httpClients: List<OkHttpClient> by lazy {
+        val primary = app.baseClient.newBuilder()
+            .dns(HiCineDns.ipv4SystemFirst)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+
+        val dohHttp11 = app.baseClient.newBuilder()
+            .dns(HiCineDns.dohFirst)
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .apply { applyPermissiveSsl(this) }
+            .build()
+
+        val pureDoh = OkHttpClient.Builder()
+            .dns(HiCineDns.dohFirst)
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .apply { applyPermissiveSsl(this) }
+            .build()
+
+        listOf(primary, dohHttp11, pureDoh)
+    }
+
+    private val noRedirectClients: List<OkHttpClient> by lazy {
+        httpClients.map { c ->
+            c.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(7, TimeUnit.SECONDS)
+                .readTimeout(12, TimeUnit.SECONDS)
+                .callTimeout(15, TimeUnit.SECONDS)
+                .build()
+        }
+    }
+
+    private fun applyPermissiveSsl(builder: OkHttpClient.Builder) {
+        runCatching {
+            val tm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            val sc = SSLContext.getInstance("TLS")
+            sc.init(null, arrayOf<TrustManager>(tm), SecureRandom())
+            builder.sslSocketFactory(sc.socketFactory, tm)
+            builder.hostnameVerifier(HostnameVerifier { _, _ -> true })
+        }
+    }
+
+    private val titleCache = ConcurrentHashMap<String, JSONObject>()
 
     override val mainPage = mainPageOf(
-        "trending" to "Trending",
-        "recent" to "Latest Uploads",
-        "movies" to "Hollywood Movies",
-        "series" to "Hollywood Series",
-        "bolly_movies" to "Bollywood Movies",
-        "bolly_series" to "Bollywood Series",
-        "anime" to "Anime"
+        "home:trending" to "Trending",
+        "home:movies" to "Latest Movies",
+        "home:newEps" to "Latest Episodes",
+        "browse:type=movie&industry=hollywood" to "Hollywood Movies",
+        "browse:type=series&industry=hollywood" to "Hollywood Series",
+        "browse:type=movie&industry=bollywood" to "Bollywood Movies",
+        "browse:type=series&industry=bollywood" to "Bollywood Series",
+        "browse:type=anime" to "Anime"
     )
 
-    // ---------------------------------------------------------------- helpers
-    private suspend fun getJson(url: String): JsonNode {
-        val r = app.get(url, headers = mapOf("User-Agent" to UA, "Accept" to "application/json, text/plain, */*"))
-        if (r.code !in 200..299) throw Exception("HTTP ${r.code} $url")
-        return mapper.readTree(r.text)
+    // =========================================================================
+    // HTTP Helpers
+    // =========================================================================
+
+    private fun httpGetRaw(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        redirect: Boolean = true
+    ): Pair<Int, Pair<String, Map<String, String>>>? {
+        val pool = if (redirect) httpClients else noRedirectClients
+        for (client in pool) {
+            val res = runCatching {
+                val rb = Request.Builder().url(url).get()
+                if (!headers.containsKey("User-Agent")) rb.header("User-Agent", ua)
+                headers.forEach { (k, v) -> rb.header(k, v) }
+                client.newCall(rb.build()).execute().use { resp ->
+                    val hdrMap = HashMap<String, String>()
+                    for (i in 0 until resp.headers.size) {
+                        hdrMap[resp.headers.name(i).lowercase()] = resp.headers.value(i)
+                    }
+                    val loc = resp.header("Location")
+                    if (!loc.isNullOrBlank()) hdrMap["location"] = loc
+                    val body = if (redirect) (resp.body?.string() ?: "") else ""
+                    resp.code to (body to hdrMap)
+                }
+            }.getOrNull()
+            if (res != null) return res
+        }
+        return null
     }
 
-    private fun JsonNode.s(key: String): String {
-        val n = get(key)
-        return if (n == null || n.isNull) "" else n.asText("")
+    private fun httpGetText(url: String, headers: Map<String, String> = emptyMap()): String? {
+        val res = httpGetRaw(url, headers, redirect = true) ?: return null
+        return if (res.first in 200..299) res.second.first else null
     }
 
-    private fun decode(s: String) = s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-        .replace("&quot;", "\"").replace("&#039;", "'").replace("&#39;", "'").replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-
-    private fun stripTags(h: String) = decode(h.replace(Regex("<[^>]*>"), " ")).replace(Regex("\\s+"), " ").trim()
-
-    private fun yearOf(rec: JsonNode): Int? {
-        Regex("\\((19\\d{2}|20\\d{2})\\)").find(rec.s("title"))?.let { return it.groupValues[1].toInt() }
-        val y = rec.s("date").take(4).toIntOrNull()
-        return if (y != null && y in 1901..2099) y else null
+    private fun httpGetJson(url: String, headers: Map<String, String> = emptyMap()): JSONObject? {
+        val txt = httpGetText(
+            url,
+            mapOf(
+                "User-Agent" to ua,
+                "Referer" to "$HICINE_HELP_ORIGIN/",
+                "Accept" to "application/json, text/plain, */*"
+            ) + headers
+        )?.trim() ?: return null
+        if (!txt.startsWith("{")) return null
+        return runCatching { JSONObject(txt) }.getOrNull()
     }
 
-    private fun cleanTitle(t: String) =
-        decode(t.trim()).replace(Regex("\\s*\\((19\\d{2}|20\\d{2})\\)\\s*$"), "").trim()
+    private fun httpHeadOk(url: String, referer: String = ""): Boolean {
+        for (client in httpClients.take(2)) {
+            val ok = runCatching {
+                val rb = Request.Builder().url(url).head().header("User-Agent", ua)
+                if (referer.isNotBlank()) rb.header("Referer", referer)
+                client.newCall(rb.build()).execute().use { resp ->
+                    resp.code in 200..299
+                }
+            }.getOrNull()
+            if (ok == true) return true
+        }
+        return false
+    }
 
-    private fun fixImg(u: String): String {
-        val s = u.trim()
+    private fun resolveRedirectLocation(url: String, referer: String = "$HICINE_HELP_ORIGIN/"): String? {
+        for (client in noRedirectClients) {
+            val loc = runCatching {
+                val rb = Request.Builder()
+                    .url(url)
+                    .get()
+                    .header("User-Agent", ua)
+                    .header("Referer", referer)
+                client.newCall(rb.build()).execute().use { resp ->
+                    if (resp.code in 300..399) {
+                        val rawLoc = resp.header("Location")?.trim()
+                        if (!rawLoc.isNullOrBlank()) {
+                            return@use if (rawLoc.startsWith("http", ignoreCase = true)) {
+                                rawLoc
+                            } else {
+                                URI(url).resolve(rawLoc).toString()
+                            }
+                        }
+                    }
+                    val fin = resp.request.url.toString()
+                    if (resp.code in 200..299 && fin != url) fin else null
+                }
+            }.getOrNull()
+            if (!loc.isNullOrBlank()) return loc
+        }
+        return null
+    }
+
+    // =========================================================================
+    // Text / Parsing Helpers
+    // =========================================================================
+
+    private fun cleanTitle(raw: String?): String {
+        var s = raw.orEmpty()
+            .replace("&amp;", "&")
+            .replace("&#038;", "&")
+            .replace("&#8217;", "'")
+            .replace("&#8211;", "-")
+            .replace("&#8220;", "\"")
+            .replace("&#8221;", "\"")
+            .replace("&quot;", "\"")
+            .replace(Regex("<[^>]+>"), " ")
+            .trim()
+        s = s.replace(Regex("""^(?:DownloadI?|Watch)\s+""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""^\[\s*18\+\s*]\s*""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""\s*\|\s*VegaMovieZ.*$""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""\s*\(\s*(?:19|20)\d{2}\s*\)\s*$"""), "")
+        return s.replace(Regex("""\s+"""), " ").trim()
+    }
+
+    private fun normalizeTitleForMatch(raw: String?): String {
+        return cleanTitle(raw)
+            .lowercase()
+            .replace(Regex("""[^a-z0-9]+"""), " ")
+            .trim()
+    }
+
+    private fun extractYear(vararg fields: String?): Int? {
+        for (f in fields) {
+            if (f.isNullOrBlank()) continue
+            val m = Regex("""\b((?:19|20)\d{2})\b""").find(f)
+            val y = m?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (y != null && y in 1920..2035) return y
+        }
+        return null
+    }
+
+    private fun fixPoster(raw: String?): String? {
+        val s = raw?.trim().orEmpty()
+        if (s.isBlank() || s == "null") return null
         return when {
-            s.isEmpty() -> ""
             s.startsWith("//") -> "https:$s"
-            s.startsWith("/") -> "https://storage.hicine.sbs$s"
-            s.startsWith("http://") -> "https://" + s.substring(7)
+            s.startsWith("/") -> "$HICINE_SBS_STORAGE$s"
+            s.startsWith("http://") -> "https://${s.removePrefix("http://")}"
             else -> s
         }
     }
 
-    private fun qualityText(t: String): String {
-        val m = Regex("\\b(2160p|1440p|1080p|720p|480p|360p)\\b", RegexOption.IGNORE_CASE).find(t)
-        if (m != null) return m.groupValues[1].lowercase()
-        if (Regex("\\b4k\\b", RegexOption.IGNORE_CASE).containsMatchIn(t)) return "2160p"
-        return ""
+    private fun extractQualityLabel(text: String?): String {
+        val s = text.orEmpty()
+        val m = Regex("""\b(2160p|1440p|1080p|720p|480p|360p|4k)\b""", RegexOption.IGNORE_CASE).find(s)
+            ?: return ""
+        val q = m.groupValues[1].lowercase()
+        return if (q == "4k") "2160p" else q
     }
 
-    private fun qInt(q: String) = q.removeSuffix("p").toIntOrNull() ?: Qualities.Unknown.value
-
-    private fun sizeText(t: String) =
-        Regex("([\\d.]+)\\s*(GB|MB)", RegexOption.IGNORE_CASE).find(t)?.let { it.groupValues[1] + it.groupValues[2].uppercase() } ?: ""
-
-    private val langs = listOf(
-        "hindi", "punjabi", "urdu", "tamil", "telugu", "marathi", "kannada", "malayalam",
-        "bengali", "gujarati", "english", "korean", "japanese", "chinese", "spanish", "arabic"
-    )
-
-    private fun langText(t: String): String {
-        val s = decode(t.lowercase())
-        return langs.filter { s.contains(it) }.joinToString("-")
+    private fun qualityValue(label: String): Int {
+        return when (label.lowercase()) {
+            "2160p", "4k" -> Qualities.P2160.value
+            "1440p" -> Qualities.P1440.value
+            "1080p" -> Qualities.P1080.value
+            "720p" -> Qualities.P720.value
+            "480p" -> Qualities.P480.value
+            "360p" -> Qualities.P360.value
+            else -> Qualities.Unknown.value
+        }
     }
 
-    private fun langLabel(l: String) = l.split("-").joinToString("-") { it.replaceFirstChar { c -> c.uppercase() } }
-
-    private fun langTier(l: String) = when {
-        l.isEmpty() -> 3
-        l.contains("hindi") -> 0
-        l.contains("punjabi") || l.contains("urdu") -> 1
-        l.contains("english") -> 4
-        else -> 2
+    private fun qualityRank(label: String): Int {
+        return when (label.lowercase()) {
+            "2160p", "4k" -> 5
+            "1440p" -> 4
+            "1080p" -> 3
+            "720p" -> 2
+            "480p" -> 1
+            "360p" -> 0
+            else -> 1
+        }
     }
 
-    private fun detailUrl(ct: String, id: String) = "$mainUrl/api/${cols[ct]!!.path}/$id"
+    private fun extractSizeLabel(text: String?): String {
+        val m = Regex("""([\d.]+)\s*(GB|MB)""", RegexOption.IGNORE_CASE).find(text.orEmpty()) ?: return ""
+        return "${m.groupValues[1]}${m.groupValues[2].uppercase()}"
+    }
 
-    private fun ctOf(rec: JsonNode, forced: String?): String {
-        if (forced != null && cols.containsKey(forced)) return forced
-        val c = rec.s("contentType")
-        if (cols.containsKey(c)) return c
-        val cats = rec.s("categories")
+    private fun extractLangLabel(text: String?): String {
+        val s = text.orEmpty().lowercase()
+        val langs = listOf(
+            "hindi", "punjabi", "urdu", "tamil", "telugu", "marathi",
+            "kannada", "malayalam", "bengali", "gujarati", "english",
+            "korean", "japanese", "chinese", "spanish", "arabic"
+        )
+        val found = langs.filter { s.contains(it) }
+        return found.joinToString("-") { it.replaceFirstChar { c -> c.uppercaseChar() } }
+    }
+
+    private fun langTier(langLabel: String): Int {
+        val l = langLabel.lowercase()
         return when {
-            Regex("anime", RegexOption.IGNORE_CASE).containsMatchIn(cats) -> "anime"
-            Regex("bollywood", RegexOption.IGNORE_CASE).containsMatchIn(cats) ->
-                if (Regex("series", RegexOption.IGNORE_CASE).containsMatchIn(cats)) "bolly_series" else "bolly_movies"
-            Regex("series|korean|k-drama", RegexOption.IGNORE_CASE).containsMatchIn(cats) -> "series"
-            else -> "movies"
+            l.isBlank() -> 3
+            l.contains("hindi") -> 0
+            l.contains("punjabi") || l.contains("urdu") -> 1
+            l.contains("english") -> 4
+            else -> 2
         }
     }
 
-    private fun toCard(rec: JsonNode, forced: String? = null): SearchResponse? {
-        val id = rec.s("record_id")
-        if (id.isEmpty()) return null
-        val ct = ctOf(rec, forced)
-        val type = cols[ct]!!.type
-        val title = cleanTitle(rec.s("title"))
-        val poster = fixImg(rec.s("featured_image").ifEmpty { rec.s("poster") })
-        val url = detailUrl(ct, id)
-        return if (type == TvType.Movie) {
-            newMovieSearchResponse(title, url, TvType.Movie) {
-                this.posterUrl = poster.ifEmpty { null }
-                this.year = yearOf(rec)
+    private fun extractQueryParam(url: String, key: String): String? {
+        val qi = url.indexOf('?')
+        if (qi < 0) return null
+        val qs = url.substring(qi + 1).substringBefore('#')
+        for (pair in qs.split('&')) {
+            val eq = pair.indexOf('=')
+            val k = if (eq >= 0) pair.substring(0, eq) else pair
+            val decodedK = runCatching { URLDecoder.decode(k, "UTF-8") }.getOrDefault(k)
+            if (decodedK == key) {
+                val v = if (eq >= 0) pair.substring(eq + 1) else ""
+                return runCatching { URLDecoder.decode(v, "UTF-8") }.getOrDefault(v)
             }
-        } else {
-            newTvSeriesSearchResponse(title, url, type) {
-                this.posterUrl = poster.ifEmpty { null }
-                this.year = yearOf(rec)
+        }
+        return null
+    }
+
+    private fun toHelpSearchResponse(obj: JSONObject): SearchResponse? {
+        val id = obj.optString("id", "").trim()
+        if (id.isBlank()) return null
+        val rawTitle = obj.optString("title", "").ifBlank { obj.optString("full", "") }
+        val title = cleanTitle(rawTitle).ifBlank { return null }
+        val full = obj.optString("full", "")
+        val kind = obj.optString("kind", "movie").lowercase()
+        val isAnime = full.contains("anime", ignoreCase = true)
+        val tvType = when {
+            kind == "series" && isAnime -> TvType.Anime
+            kind == "series" -> TvType.TvSeries
+            else -> TvType.Movie
+        }
+        val year = obj.optInt("year", 0).takeIf { it > 1900 }
+            ?: extractYear(full, rawTitle)
+        val poster = fixPoster(obj.optString("poster", "")) ?: HICINE_PLACEHOLDER
+        val url = "$HICINE_HELP_ORIGIN/title/$id"
+
+        return when (tvType) {
+            TvType.Anime -> newAnimeSearchResponse(title, url, TvType.Anime) {
+                this.posterUrl = poster
+                this.year = year
+            }
+            TvType.TvSeries -> newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+            }
+            else -> newMovieSearchResponse(title, url, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
             }
         }
     }
 
-    private fun arr(d: JsonNode): List<JsonNode> {
-        val a = if (d.isArray) d else d.get("data")
-        return if (a != null && a.isArray) a.toList() else emptyList()
+    private fun toLegacySbsSearchResponse(obj: JSONObject, forcedCol: String? = null): SearchResponse? {
+        val recId = obj.opt("record_id")?.toString()?.trim().orEmpty()
+        if (recId.isBlank()) return null
+        val rawTitle = obj.optString("title", "").trim()
+        val title = cleanTitle(rawTitle).ifBlank { return null }
+        val cats = obj.optString("categories", "").lowercase()
+        val col = forcedCol ?: when {
+            cats.contains("anime") -> "anime"
+            cats.contains("bollywood") && cats.contains("series") -> "bollywood_series"
+            cats.contains("bollywood") -> "bollywood_movies"
+            cats.contains("series") || cats.contains("k-drama") -> "hollywood_series"
+            else -> "hollywood_movies"
+        }
+        val isSeries = col.contains("series") || col == "anime"
+        val tvType = when {
+            col == "anime" -> TvType.Anime
+            isSeries -> TvType.TvSeries
+            else -> TvType.Movie
+        }
+        val poster = fixPoster(obj.optString("featured_image").ifBlank { obj.optString("poster") })
+            ?: HICINE_PLACEHOLDER
+        val year = extractYear(rawTitle, obj.optString("date"))
+        val url = "$HICINE_SBS_API/api/$col/$recId"
+
+        return when (tvType) {
+            TvType.Anime -> newAnimeSearchResponse(title, url, TvType.Anime) {
+                this.posterUrl = poster
+                this.year = year
+            }
+            TvType.TvSeries -> newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
+                this.posterUrl = poster
+                this.year = year
+            }
+            else -> newMovieSearchResponse(title, url, TvType.Movie) {
+                this.posterUrl = poster
+                this.year = year
+            }
+        }
     }
 
-    // ---------------------------------------------------------------- main page
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
-        val dbg = Dbg("getMainPage ${request.name}")
-        try {
-            val off = (page - 1) * PAGE
-            val key = request.data
-            val items: List<SearchResponse> = when (key) {
-                "trending" -> arr(getJson("$mainUrl/api/trending-paginated?offset=$off&limit=$PAGE")).mapNotNull { toCard(it) }
-                "recent" -> {
-                    if (page > 1) emptyList()
-                    else arr(getJson("$mainUrl/api/recent")).take(PAGE).mapNotNull { toCard(it) }
+    // =========================================================================
+    // MainPage & Search
+    // =========================================================================
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val spec = request.data
+        val items = ArrayList<SearchResponse>()
+        var hasNext = false
+
+        if (spec.startsWith("home:")) {
+            if (page > 1) {
+                return newHomePageResponse(HomePageList(request.name, emptyList()), hasNext = false)
+            }
+            val key = spec.removePrefix("home:")
+            val homeJson = httpGetJson("$HICINE_HELP_ORIGIN/hapi/home")
+            val arr = homeJson?.optJSONArray(key)
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { toHelpSearchResponse(it) }?.let(items::add)
                 }
-                else -> arr(getJson("$mainUrl/api/${cols[key]!!.path}?offset=$off&limit=$PAGE")).mapNotNull { toCard(it, key) }
             }
-            dbg.log("${request.name} page=$page -> ${items.size}")
-            if (items.isEmpty() && page == 1) {
-                dbg.copy("trang chủ trống")
-            }
-            return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty() && key != "recent")
-        } catch (e: Throwable) {
-            if (e is java.util.concurrent.CancellationException) throw e
-            dbg.err("getMainPage", e)
-            dbg.copy("getMainPage lỗi")
-            return null
-        }
-    }
-
-    // ---------------------------------------------------------------- search
-    override suspend fun search(query: String): List<SearchResponse> {
-        val dbg = Dbg("search $query")
-        try {
-            val q = query.trim()
-            if (q.isEmpty()) return emptyList()
-            fun norm(t: String) = t.lowercase().replace("&", "and").replace(Regex("[^a-z0-9]+"), "")
-            val words = q.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length > 1 }
-
-            suspend fun fetchQ(t: String): List<JsonNode> = try {
-                arr(getJson("$mainUrl/api/search/" + URLEncoder.encode(t, "UTF-8").replace("+", "%20")))
-            } catch (e: Throwable) {
-                if (e is java.util.concurrent.CancellationException) throw e
-                dbg.log("search '$t' lỗi: ${e.message}")
-                emptyList()
-            }
-
-            val items = fetchQ(q).toMutableList()
-            if (items.size < 3 && words.size > 1) {
-                val variants = mutableListOf(words.joinToString("-"), words.joinToString(" "))
-                words.sortedByDescending { it.length }.take(2).forEach { if (it.length > 2) variants.add(it) }
-                for (v in variants.distinct().filter { it != q }) {
-                    for (rec in fetchQ(v)) {
-                        val t = norm(rec.s("title").ifEmpty { rec.s("name") })
-                        if (words.all { t.contains(norm(it)) }) items.add(rec)
+        } else if (spec.startsWith("browse:")) {
+            val query = spec.removePrefix("browse:")
+            val browseJson = httpGetJson("$HICINE_HELP_ORIGIN/hapi/browse?$query&page=$page")
+            if (browseJson != null) {
+                val arr = browseJson.optJSONArray("items")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { toHelpSearchResponse(it) }?.let(items::add)
                     }
                 }
+                hasNext = browseJson.optBoolean("hasMore", false)
             }
-            val seen = HashSet<String>()
-            val out = ArrayList<SearchResponse>()
-            for (rec in items) {
-                val c = toCard(rec) ?: continue
-                val k = c.name.lowercase() + "|" + (rec.s("record_id"))
-                val k2 = c.name.lowercase() + "|" + (yearOf(rec) ?: 0)
-                if (!seen.add(k2)) continue
-                out.add(c)
-            }
-            dbg.log("search '$q' -> ${out.size}")
-            return out
-        } catch (e: Throwable) {
-            if (e is java.util.concurrent.CancellationException) throw e
-            dbg.err("search", e)
-            dbg.copy("search lỗi")
-            return emptyList()
         }
+
+        // Fallback sang api.hicine.sbs nếu hicine.help không trả về dữ liệu
+        if (items.isEmpty()) {
+            val limit = 20
+            val offset = (page - 1) * limit
+            val fallbackCol = when {
+                spec.contains("anime") -> "anime"
+                spec.contains("bollywood") && spec.contains("series") -> "bollywood_series"
+                spec.contains("bollywood") -> "bollywood_movies"
+                spec.contains("series") || spec == "home:newEps" -> "hollywood_series"
+                spec == "home:trending" -> "trending-paginated"
+                else -> "hollywood_movies"
+            }
+            val url = "$HICINE_SBS_API/api/$fallbackCol?offset=$offset&limit=$limit"
+            val json = httpGetJson(url, mapOf("Referer" to "https://www.hicine.sbs/"))
+            val arr = json?.optJSONArray("data")
+            if (arr != null) {
+                val forced = if (fallbackCol == "trending-paginated") null else fallbackCol
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { toLegacySbsSearchResponse(it, forced) }?.let(items::add)
+                }
+                hasNext = arr.length() >= limit
+            }
+        }
+
+        return newHomePageResponse(HomePageList(request.name, items), hasNext = hasNext)
     }
 
-    // ---------------------------------------------------------------- parse links
-    private class Variant(val url: String, val quality: String)
-    private class EpInfo(val num: Int, val variants: List<Variant>)
+    override suspend fun search(query: String): List<SearchResponse> {
+        val q = query.trim()
+        if (q.isBlank()) return emptyList()
+        val encoded = URLEncoder.encode(q, "UTF-8")
+        val out = ArrayList<SearchResponse>()
+        val seen = HashSet<String>()
 
-    private fun parseSeasonEpisodes(text: String): List<EpInfo> {
-        val out = ArrayList<EpInfo>()
-        for (line in decode(text).split(Regex("\\r?\\n"))) {
-            val m = Regex("episode\\s*(\\d+)\\s*[:\\-]?\\s*(.*)", RegexOption.IGNORE_CASE).find(line) ?: continue
-            val num = m.groupValues[1].toInt()
-            val rest = m.groupValues[2]
-            val variants = ArrayList<Variant>()
-            val re = Regex("(https?://[^\\s,]+?)\\s*,\\s*,?\\s*([^:]*?)(?=\\s*:|$)")
-            for (h in re.findAll(rest)) {
-                val label = h.groupValues[2].trim()
-                variants.add(Variant(h.groupValues[1], qualityText(label).ifEmpty { label.ifEmpty { "auto" } }))
+        val helpJson = httpGetJson("$HICINE_HELP_ORIGIN/hapi/search?q=$encoded&page=1")
+        val helpArr = helpJson?.optJSONArray("items")
+        if (helpArr != null) {
+            for (i in 0 until helpArr.length()) {
+                val obj = helpArr.optJSONObject(i) ?: continue
+                val sr = toHelpSearchResponse(obj) ?: continue
+                val key = "${sr.name.lowercase()}|${sr.year ?: 0}"
+                if (seen.add(key)) out.add(sr)
             }
-            if (variants.isEmpty()) {
-                Regex("https?://[^\\s,]+").findAll(rest).forEach { variants.add(Variant(it.value, "auto")) }
-            }
-            if (variants.isNotEmpty()) out.add(EpInfo(num, variants))
         }
+
+        if (out.isEmpty()) {
+            val raw = httpGetText(
+                "$HICINE_SBS_API/api/search/$encoded",
+                mapOf("Referer" to "https://www.hicine.sbs/", "Accept" to "application/json")
+            )?.trim()
+            val arr = when {
+                raw?.startsWith("[") == true -> runCatching { JSONArray(raw) }.getOrNull()
+                raw?.startsWith("{") == true -> runCatching { JSONObject(raw).optJSONArray("results") ?: JSONObject(raw).optJSONArray("data") }.getOrNull()
+                else -> null
+            }
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val sr = toLegacySbsSearchResponse(obj) ?: continue
+                    val key = "${sr.name.lowercase()}|${sr.year ?: 0}"
+                    if (seen.add(key)) out.add(sr)
+                }
+            }
+        }
+
         return out
     }
 
-    private class Target(val workerUrl: String, val quality: String, val size: String, val lang: String)
+    // =========================================================================
+    // Ref Parsing (Hỗ trợ cả hicine.help v2 lẫn legacy bs/api/... & api.hicine.sbs)
+    // =========================================================================
 
-    private fun parseMovieLinks(links: String): List<Target> {
-        val out = ArrayList<Target>()
-        for (line in links.split(Regex("\\r?\\n"))) {
-            val m = Regex("https?://[^\\s,]+").find(line) ?: continue
-            out.add(Target(m.value, qualityText(line).ifEmpty { "auto" }, sizeText(line), langText(line)))
+    private data class HiCineRef(
+        val isHelpV2: Boolean,
+        val helpId: String = "",
+        val legacyUrl: String = "",
+        val kind: String = "movie",
+        val season: Int = 0,
+        val episode: Int = 0,
+        val imdbHint: String = "",
+        val titleHint: String = ""
+    )
+
+    private fun repairLegacyApiUrl(raw: String): String {
+        var s = raw.trim()
+        if (s.startsWith("bs/api/", ignoreCase = true)) {
+            s = "$HICINE_SBS_API/${s.substring(3)}"
+        } else if (s.startsWith("/api/", ignoreCase = true)) {
+            s = "$HICINE_SBS_API$s"
+        } else if (s.startsWith("api/", ignoreCase = true)) {
+            s = "$HICINE_SBS_API/$s"
         }
-        return out
+        return s
     }
 
+    private fun parseHiCineRef(rawData: String): HiCineRef? {
+        val raw = rawData.trim()
+        if (raw.isBlank()) return null
 
-    // ---------------------------------------------------------------- subtitles: OpenSubtitles REST + Stremio V3 + SubDL
+        // Format mới: hicine:v2:<id>|||<kind>|||<season>|||<ep>|||<imdb>|||<title>
+        if (raw.startsWith("hicine:v2:")) {
+            val parts = raw.removePrefix("hicine:v2:").split("|||")
+            val id = parts.getOrNull(0)?.trim().orEmpty()
+            if (id.isNotBlank()) {
+                return HiCineRef(
+                    isHelpV2 = true,
+                    helpId = id,
+                    kind = parts.getOrNull(1)?.ifBlank { "movie" } ?: "movie",
+                    season = parts.getOrNull(2)?.toIntOrNull() ?: 0,
+                    episode = parts.getOrNull(3)?.toIntOrNull() ?: 0,
+                    imdbHint = parts.getOrNull(4)?.trim().orEmpty(),
+                    titleHint = parts.getOrNull(5)?.trim().orEmpty()
+                )
+            }
+        }
 
-    private data class SubtitleMediaRef(
-        val type: String,
+        // URL hicine.help/title/<id> hoặc /hapi/t?c=<id>
+        Regex("""hicine\.help/(?:title/|hapi/t\?c=)([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE).find(raw)?.let { m ->
+            val id = m.groupValues[1]
+            return HiCineRef(isHelpV2 = true, helpId = id)
+        }
+
+        // Legacy pipe format: (https://api.hicine.sbs/api/...|bs/api/...)|||season|||ep
+        val pipeParts = raw.split("|||")
+        val repairedUrl = repairLegacyApiUrl(pipeParts[0])
+        if (repairedUrl.contains("/api/", ignoreCase = true)) {
+            val urlSeasonEp = Regex("""/season/(\d+)/episode/(\d+)""", RegexOption.IGNORE_CASE).find(repairedUrl)
+            val baseApiUrl = repairedUrl.replace(Regex("""/season/\d+/episode/\d+.*$""", RegexOption.IGNORE_CASE), "")
+            val s = pipeParts.getOrNull(1)?.toIntOrNull()
+                ?: urlSeasonEp?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?: 0
+            val e = pipeParts.getOrNull(2)?.toIntOrNull()
+                ?: urlSeasonEp?.groupValues?.getOrNull(2)?.toIntOrNull()
+                ?: 0
+            val isSeries = baseApiUrl.contains("series", ignoreCase = true) ||
+                baseApiUrl.contains("anime", ignoreCase = true) ||
+                s > 0 || e > 0
+            return HiCineRef(
+                isHelpV2 = false,
+                legacyUrl = baseApiUrl,
+                kind = if (isSeries) "series" else "movie",
+                season = s,
+                episode = e
+            )
+        }
+
+        return null
+    }
+
+    // =========================================================================
+    // Load Detail
+    // =========================================================================
+
+    override suspend fun load(url: String): LoadResponse? {
+        val ref = parseHiCineRef(url) ?: return null
+        if (ref.isHelpV2) {
+            return loadFromHelp(ref.helpId, url)
+        }
+        return loadFromLegacySbs(ref.legacyUrl, url)
+    }
+
+    private suspend fun loadFromHelp(helpId: String, originalUrl: String): LoadResponse? {
+        val detail = titleCache[helpId] ?: httpGetJson("$HICINE_HELP_ORIGIN/hapi/t?c=${URLEncoder.encode(helpId, "UTF-8")}")
+            ?.also { titleCache[helpId] = it }
+            ?: return null
+
+        val rawTitle = detail.optString("title", "").ifBlank { detail.optString("full", "") }
+        val title = cleanTitle(rawTitle).ifBlank { "HiCine Title" }
+        val full = detail.optString("full", "")
+        val kind = detail.optString("kind", "movie").lowercase()
+        val year = detail.optInt("year", 0).takeIf { it > 1900 } ?: extractYear(full, rawTitle)
+        val imdb = detail.optString("imdb", "").trim().takeIf { it.startsWith("tt") }.orEmpty()
+        val plot = detail.optString("plot", "").trim()
+            .ifBlank { detail.optJSONObject("meta")?.optString("description", "").orEmpty() }
+            .takeIf { it.isNotBlank() }
+
+        val meta = detail.optJSONObject("meta")
+        val poster = fixPoster(
+            meta?.optString("poster").orEmpty()
+                .ifBlank { detail.optString("poster", "") }
+        ) ?: if (imdb.isNotBlank()) "https://images.metahub.space/poster/medium/$imdb/img" else HICINE_PLACEHOLDER
+        val backdrop = fixPoster(meta?.optString("background").orEmpty()) ?: poster
+
+        val genres = ArrayList<String>()
+        meta?.optJSONArray("genres")?.let { gArr ->
+            for (i in 0 until gArr.length()) {
+                gArr.optString(i, "").trim().takeIf { it.isNotBlank() }?.let(genres::add)
+            }
+        }
+
+        val groupsArr = detail.optJSONArray("groups") ?: JSONArray()
+        val safeTitleHint = title.replace("|||", " ")
+
+        if (kind == "movie") {
+            val dataRef = "hicine:v2:$helpId|||movie|||0|||0|||$imdb|||$safeTitleHint"
+            return newMovieLoadResponse(title, originalUrl, TvType.Movie, dataRef) {
+                this.posterUrl = poster
+                this.backgroundPosterUrl = backdrop
+                this.year = year
+                this.plot = plot
+                if (genres.isNotEmpty()) this.tags = genres
+            }
+        }
+
+        // Series / Anime: chọn 1 group đại diện cho mỗi season rồi gọi song song /hapi/g
+        val seasonReps = LinkedHashMap<Int, Pair<String, Int>>() // season -> (k, score)
+        for (i in 0 until groupsArr.length()) {
+            val gObj = groupsArr.optJSONObject(i) ?: continue
+            val k = gObj.optString("k", "").trim()
+            if (k.isBlank()) continue
+            val sNum = gObj.optInt("season", 1).coerceAtLeast(1)
+            val head = gObj.optString("head", "")
+            val qScore = qualityRank(gObj.optString("quality", "")) + if (head.contains("hindi", ignoreCase = true)) 10 else 0
+            val existing = seasonReps[sNum]
+            if (existing == null || qScore > existing.second) {
+                seasonReps[sNum] = k to qScore
+            }
+        }
+
+        val episodes = seasonReps.entries.toList().amap { (sNum, pair) ->
+            val gJson = httpGetJson("$HICINE_HELP_ORIGIN/hapi/g?k=${URLEncoder.encode(pair.first, "UTF-8")}")
+            val itemsArr = gJson?.optJSONArray("items") ?: JSONArray()
+            val list = ArrayList<Episode>(itemsArr.length())
+            val seenEp = HashSet<Int>()
+            for (j in 0 until itemsArr.length()) {
+                val epObj = itemsArr.optJSONObject(j) ?: continue
+                val epNum = epObj.optInt("ep", j + 1).coerceAtLeast(1)
+                if (!seenEp.add(epNum)) continue
+                val epData = "hicine:v2:$helpId|||series|||$sNum|||$epNum|||$imdb|||$safeTitleHint"
+                list.add(
+                    newEpisode(epData) {
+                        this.name = "Episode $epNum"
+                        this.season = sNum
+                        this.episode = epNum
+                        this.posterUrl = poster
+                    }
+                )
+            }
+            list
+        }.flatten().sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
+
+        if (episodes.isEmpty()) {
+            // Fallback sang Movie nếu series chưa có tập riêng
+            val dataRef = "hicine:v2:$helpId|||movie|||0|||0|||$imdb|||$safeTitleHint"
+            return newMovieLoadResponse(title, originalUrl, TvType.Movie, dataRef) {
+                this.posterUrl = poster
+                this.backgroundPosterUrl = backdrop
+                this.year = year
+                this.plot = plot
+                if (genres.isNotEmpty()) this.tags = genres
+            }
+        }
+
+        val tvType = if (full.contains("anime", ignoreCase = true)) TvType.Anime else TvType.TvSeries
+        return newTvSeriesLoadResponse(title, originalUrl, tvType, episodes) {
+            this.posterUrl = poster
+            this.backgroundPosterUrl = backdrop
+            this.year = year
+            this.plot = plot
+            if (genres.isNotEmpty()) this.tags = genres
+        }
+    }
+
+    private suspend fun loadFromLegacySbs(apiUrl: String, originalUrl: String): LoadResponse? {
+        val det = httpGetJson(apiUrl, mapOf("Referer" to "https://www.hicine.sbs/")) ?: return null
+        val title = cleanTitle(det.optString("title", "")).ifBlank { "HiCine Title" }
+        val poster = fixPoster(det.optString("featured_image").ifBlank { det.optString("poster") }) ?: HICINE_PLACEHOLDER
+        val year = extractYear(det.optString("title"), det.optString("date"))
+        val plot = det.optString("content", "").ifBlank { det.optString("excerpt", "") }
+            .replace(Regex("<[^>]+>"), " ").trim().takeIf { it.isNotBlank() }
+
+        val episodes = ArrayList<Episode>()
+        for (s in 1..20) {
+            val seasonText = det.optString("season_$s", "").trim()
+            if (seasonText.isBlank() || seasonText == "null") continue
+            for (line in seasonText.split(Regex("""\r?\n"""))) {
+                val m = Regex("""episode\s*(\d+)""", RegexOption.IGNORE_CASE).find(line) ?: continue
+                val epNum = m.groupValues[1].toIntOrNull() ?: continue
+                episodes.add(
+                    newEpisode("$apiUrl|||$s|||$epNum") {
+                        this.name = "Episode $epNum"
+                        this.season = s
+                        this.episode = epNum
+                        this.posterUrl = poster
+                    }
+                )
+            }
+        }
+
+        return if (episodes.isEmpty()) {
+            newMovieLoadResponse(title, originalUrl, TvType.Movie, "$apiUrl|||0|||0") {
+                this.posterUrl = poster
+                this.year = year
+                this.plot = plot
+            }
+        } else {
+            val tvType = if (apiUrl.contains("anime", ignoreCase = true)) TvType.Anime else TvType.TvSeries
+            newTvSeriesLoadResponse(title, originalUrl, tvType, episodes) {
+                this.posterUrl = poster
+                this.year = year
+                this.plot = plot
+            }
+        }
+    }
+
+    // =========================================================================
+    // TMDB Match & Subtitles (OpenSubtitles + SubDL)
+    // =========================================================================
+
+    private data class TmdbMatch(
         val tmdbId: Int,
-        val season: Int?,
-        val episode: Int?
+        val imdbId: String,
+        val title: String
     )
 
-    private data class SubtitleIdentity(val tmdbId: Int, val imdbId: String)
+    private fun tmdbGet(path: String): JSONObject? {
+        val sep = if (path.contains("?")) "&" else "?"
+        for (i in tmdbHosts.indices) {
+            val idx = (tmdbPrefer + i) % tmdbHosts.size
+            val host = tmdbHosts[idx]
+            for (key in tmdbKeys) {
+                val body = httpGetText("$host$path${sep}api_key=$key", mapOf("Accept" to "application/json"))
+                    ?.trim() ?: continue
+                if (!body.startsWith("{")) continue
+                val json = runCatching { JSONObject(body) }.getOrNull() ?: continue
+                if (!json.has("status_code")) {
+                    tmdbPrefer = idx
+                    return json
+                }
+            }
+        }
+        return null
+    }
 
-    private data class SubtitleCandidate(
-        val source: String,
-        val langLabel: String,
-        val url: String,
-        val releaseHint: String
+    private fun resolveTmdbAndImdb(
+        titleHint: String,
+        yearHint: Int?,
+        imdbHint: String,
+        isTv: Boolean
+    ): TmdbMatch? {
+        var imdbId = imdbHint.trim().takeIf { it.startsWith("tt") }.orEmpty()
+        var tmdbId = 0
+        var resolvedTitle = cleanTitle(titleHint)
+        val kind = if (isTv) "tv" else "movie"
+
+        if (imdbId.isNotBlank()) {
+            val found = tmdbGet("/find/$imdbId?external_source=imdb_id")
+            val arr = found?.optJSONArray(if (isTv) "tv_results" else "movie_results")
+                ?: found?.optJSONArray("movie_results")
+                ?: found?.optJSONArray("tv_results")
+            val first = arr?.optJSONObject(0)
+            if (first != null) {
+                tmdbId = first.optInt("id", 0)
+                val t = first.optString(if (isTv) "name" else "title", "").trim()
+                if (t.isNotBlank()) resolvedTitle = t
+            }
+        }
+
+        if (tmdbId <= 0 && resolvedTitle.isNotBlank()) {
+            val enc = URLEncoder.encode(resolvedTitle, "UTF-8")
+            val searchJson = tmdbGet("/search/$kind?query=$enc&include_adult=false")
+            val results = searchJson?.optJSONArray("results")
+            if (results != null && results.length() > 0) {
+                var hit: JSONObject? = null
+                if (yearHint != null) {
+                    for (i in 0 until results.length()) {
+                        val o = results.optJSONObject(i) ?: continue
+                        val d = o.optString(if (isTv) "first_air_date" else "release_date", "")
+                        if (d.startsWith(yearHint.toString())) {
+                            hit = o
+                            break
+                        }
+                    }
+                }
+                if (hit == null) hit = results.optJSONObject(0)
+                if (hit != null) {
+                    tmdbId = hit.optInt("id", 0)
+                    val t = hit.optString(if (isTv) "name" else "title", "").trim()
+                    if (t.isNotBlank()) resolvedTitle = t
+                }
+            }
+        }
+
+        if (tmdbId > 0 && imdbId.isBlank()) {
+            val ext = tmdbGet("/$kind/$tmdbId/external_ids")
+            val exImdb = ext?.optString("imdb_id", "")?.trim().orEmpty()
+            if (exImdb.startsWith("tt")) imdbId = exImdb
+        }
+
+        return if (tmdbId > 0 || imdbId.isNotBlank()) {
+            TmdbMatch(tmdbId, imdbId, resolvedTitle)
+        } else {
+            null
+        }
+    }
+
+    private data class SubCandidate(
+        val label: String,
+        val url: String
     )
-
-    private fun extractImdbId(text: String): String =
-        Regex("""(?i)\btt\d{7,10}\b""").find(text)?.value.orEmpty()
 
     private fun appendSubExtFragment(url: String, formatHint: String = "srt"): String {
         val lower = url.lowercase()
-        if (listOf(".srt", ".vtt", ".ass", ".ssa").any { lower.contains(it) }) return url
-        val ext = when (formatHint.lowercase()) {
+        if (lower.contains(".srt") || lower.contains(".vtt") || lower.contains(".ass") || lower.contains(".ssa")) {
+            return url
+        }
+        val cleanExt = when (formatHint.lowercase()) {
             "vtt", "webvtt" -> "vtt"
             "ass" -> "ass"
             "ssa" -> "ssa"
             else -> "srt"
         }
-        return "$url#file.$ext"
+        return "$url#file.$cleanExt"
     }
 
-    private fun normalizeSubtitleTitle(value: String): String = value
-        .replace(Regex("""\b(19\d{2}|20\d{2})\b"""), " ")
-        .replace(
-            Regex(
-                """\b(hindi|english|dubbed|dual audio|multi audio|uncut|full movie|watch online|movie|web series|series|season|complete|anime|cartoon|k drama)\b""",
-                RegexOption.IGNORE_CASE
-            ),
-            " "
-        )
-        .replace(
-            Regex("""\b(s\d{1,2}|e\d{1,3}|480p|720p|1080p|2160p|4k|hdrip|webrip|web-dl|bluray)\b""", RegexOption.IGNORE_CASE),
-            " "
-        )
-        .replace(Regex("""[^a-zA-Z0-9]+"""), " ")
-        .trim()
-        .lowercase()
-
-    private fun subtitleTitleScore(a: String, b: String): Double {
-        val left = normalizeSubtitleTitle(a)
-        val right = normalizeSubtitleTitle(b)
-        if (left.isBlank() || right.isBlank()) return 0.0
-        if (left == right) return 1.0
-        if (left.contains(right) || right.contains(left)) {
-            return minOf(left.length, right.length).toDouble() /
-                maxOf(left.length, right.length).toDouble()
-        }
-        val leftWords = left.split(Regex("\\s+")).filter { it.length > 1 }.toSet()
-        val rightWords = right.split(Regex("\\s+")).filter { it.length > 1 }.toSet()
-        if (leftWords.isEmpty() || rightWords.isEmpty()) return 0.0
-        return leftWords.intersect(rightWords).size.toDouble() /
-            leftWords.union(rightWords).size.toDouble()
-    }
-
-    /**
-     * TMDB lookup dùng riêng JsonNode và TMDB key hiện có của HiCine.
-     * Không khai báo/ghi đè tmdbGet() đang dùng cho catalog.
-     */
-    private suspend fun getTmdbSubtitleJson(path: String): JsonNode? {
-        val sep = if (path.contains("?")) "&" else "?"
-        val requestPath = "$path${sep}api_key=$TMDB_KEY"
-        val hosts = listOf("https://api.tmdb.org/3", "https://api.themoviedb.org/3")
-        for (host in hosts) {
-            val text = runCatching {
-                app.get(
-                    "$host$requestPath",
-                    headers = mapOf(
-                        "User-Agent" to UA,
-                        "Accept" to "application/json"
-                    ),
-                    timeout = 10L
-                ).text
-            }.getOrNull() ?: continue
-            if (!text.trimStart().startsWith("{")) continue
-            val node = runCatching { mapper.readTree(text) }.getOrNull() ?: continue
-            if (node.has("status_code")) continue
-            return node
-        }
-        return null
-    }
-
-    /** Tìm TMDB/IMDb ID từ tiêu đề và năm của bản ghi HiCine. */
-    private suspend fun resolveSubtitleIdentity(
-        title: String,
-        year: Int?,
-        type: String
-    ): SubtitleIdentity? {
-        if (title.isBlank()) return null
-        val kind = if (type == "tv") "tv" else "movie"
-        val query = URLEncoder.encode(title.trim(), "UTF-8")
-        val yearParam = year?.let {
-            if (kind == "tv") "&first_air_date_year=$it" else "&year=$it"
-        }.orEmpty()
-
-        val search = getTmdbSubtitleJson(
-            "/search/$kind?query=$query&include_adult=false&page=1$yearParam"
-        ) ?: return null
-        val results = search.get("results")?.takeIf { it.isArray } ?: return null
-
-        data class Candidate(val id: Int, val score: Double, val year: Int?)
-        val matches = mutableListOf<Candidate>()
-        for (item in results) {
-            val id = item.get("id")?.asInt() ?: continue
-            if (id <= 0) continue
-            val candidateTitle = item.get(if (kind == "tv") "name" else "title")?.asText().orEmpty()
-            val date = item.get(if (kind == "tv") "first_air_date" else "release_date")?.asText().orEmpty()
-            val candidateYear = date.take(4).toIntOrNull()
-            val score = subtitleTitleScore(title, candidateTitle)
-            if (score < 0.62) continue
-            if (year != null && candidateYear != null && kotlin.math.abs(year - candidateYear) > 1) continue
-            matches.add(Candidate(id, score, candidateYear))
-        }
-
-        val sorted = matches.sortedWith(
-            compareByDescending<Candidate> { it.score }.thenBy {
-                if (year == null || it.year == null) 0 else kotlin.math.abs(year - it.year)
-            }
-        )
-
-        for (candidate in sorted.take(4)) {
-            val details = getTmdbSubtitleJson(
-                "/$kind/${candidate.id}?append_to_response=external_ids"
-            )
-            val imdbId = details?.get("imdb_id")?.asText().orEmpty().ifBlank {
-                details?.get("external_ids")?.get("imdb_id")?.asText().orEmpty()
-            }
-            return SubtitleIdentity(candidate.id, imdbId.takeIf { it.startsWith("tt") }.orEmpty())
-        }
-        return null
-    }
-
-    // Localhost proxy: chỉ tải và giải nén ZIP SubDL khi người xem chọn phụ đề.
-    private object HiCineSubdlProxy {
-        private data class Entry(
-            val zipUrl: String,
-            val isTv: Boolean,
-            val season: Int?,
-            val episode: Int?,
-            val userAgent: String
-        )
+    private object HiCineSubdlZipProxy {
+        data class Entry(val zipUrl: String, val isTv: Boolean, val season: Int?, val episode: Int?, val ua: String)
 
         private var serverSocket: ServerSocket? = null
         private var port: Int = -1
-        private val sequence = AtomicInteger(0)
+        private val seq = AtomicInteger(0)
         private val entries = ConcurrentHashMap<String, Entry>()
-        private val memoryCache = ConcurrentHashMap<String, Pair<String, ByteArray>>()
+        private val cache = ConcurrentHashMap<String, Pair<String, ByteArray>>()
 
         @Synchronized
         fun ensureStarted(): Int {
             if (port > 0 && serverSocket?.isClosed == false) return port
             return runCatching {
-                val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-                serverSocket = server
-                port = server.localPort
+                val ss = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+                serverSocket = ss
+                port = ss.localPort
                 Thread {
-                    while (!server.isClosed) {
+                    while (!ss.isClosed) {
                         try {
-                            val client = server.accept()
+                            val client = ss.accept()
                             Thread { handleClient(client) }.apply { isDaemon = true }.start()
                         } catch (_: Exception) {
-                            if (server.isClosed) break
+                            if (ss.isClosed) break
                         }
                     }
                 }.apply { isDaemon = true }.start()
@@ -519,62 +1009,49 @@ class HiCineProvider : MainAPI() {
             }.getOrDefault(-1)
         }
 
-        fun register(
-            zipUrl: String,
-            isTv: Boolean,
-            season: Int?,
-            episode: Int?,
-            userAgent: String
-        ): String? {
-            val localPort = ensureStarted()
-            if (localPort <= 0) return null
-            if (entries.size > 200) entries.clear()
-            val token = sequence.incrementAndGet().toString()
-            entries[token] = Entry(zipUrl, isTv, season, episode, userAgent)
-            return "http://127.0.0.1:$localPort/subdl/$token.srt"
+        fun register(zipUrl: String, isTv: Boolean, season: Int?, episode: Int?, ua: String): String? {
+            val p = ensureStarted()
+            if (p <= 0) return null
+            if (entries.size > 150) entries.clear()
+            val tok = seq.incrementAndGet().toString()
+            entries[tok] = Entry(zipUrl, isTv, season, episode, ua)
+            return "http://127.0.0.1:$p/subdl/$tok.srt"
         }
 
         private fun handleClient(socket: Socket) {
             try {
                 socket.soTimeout = 15_000
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-                val requestLine = reader.readLine() ?: return
+                val reqLine = reader.readLine() ?: return
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line.isEmpty()) break
                 }
-                val parts = requestLine.split(" ")
+                val parts = reqLine.split(" ")
                 val method = parts.getOrNull(0)?.uppercase() ?: "GET"
-                val rawPath = parts.getOrNull(1).orEmpty()
-                val token = Regex("""/subdl/(\d+)\.srt""").find(rawPath)?.groupValues?.getOrNull(1)
-                val entry = token?.let { entries[it] }
-                val output = socket.getOutputStream()
-
-                if (token == null || entry == null) {
-                    output.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
-                    output.flush()
+                val rawPath = parts.getOrNull(1) ?: ""
+                val tok = Regex("""/subdl/(\d+)\.srt""").find(rawPath)?.groupValues?.getOrNull(1)
+                val entry = tok?.let { entries[it] }
+                val out = socket.getOutputStream()
+                if (tok == null || entry == null) {
+                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    out.flush()
                     return
                 }
-
-                val resolved = memoryCache[token] ?: fetchAndUnzip(entry)?.also {
-                    if (memoryCache.size >= 12) memoryCache.clear()
-                    memoryCache[token] = it
+                val resolved = cache[tok] ?: fetchAndUnzip(entry)?.also { res ->
+                    if (cache.size >= 12) cache.clear()
+                    cache[tok] = res
                 }
                 if (resolved == null) {
-                    output.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
-                    output.flush()
+                    out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    out.flush()
                     return
                 }
-
                 val (mime, bytes) = resolved
-                val headers = "HTTP/1.1 200 OK\r\n" +
-                    "Content-Type: $mime\r\n" +
-                    "Content-Length: ${bytes.size}\r\n" +
-                    "Access-Control-Allow-Origin: *\r\n" +
-                    "Connection: close\r\n\r\n"
-                output.write(headers.toByteArray(Charsets.US_ASCII))
-                if (method != "HEAD") output.write(bytes)
-                output.flush()
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray(Charsets.US_ASCII))
+                if (method != "HEAD") out.write(bytes)
+                out.flush()
             } catch (_: Exception) {
             } finally {
                 try { socket.close() } catch (_: Exception) { }
@@ -582,505 +1059,625 @@ class HiCineProvider : MainAPI() {
         }
 
         private fun fetchAndUnzip(entry: Entry): Pair<String, ByteArray>? {
-            val zipBytes = downloadBlocking(
-                entry.zipUrl,
-                mapOf(
-                    "User-Agent" to entry.userAgent,
-                    "Referer" to "https://subdl.com/",
-                    "Accept" to "*/*"
-                )
-            ) ?: return null
-            if (zipBytes.isEmpty()) return null
-
-            if (zipBytes.size >= 4 && zipBytes[0] == 0x50.toByte() && zipBytes[1] == 0x4B.toByte()) {
-                val validExts = listOf(".srt", ".vtt", ".ass", ".ssa")
-                val found = mutableListOf<Pair<String, ByteArray>>()
-                ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
-                    var item = zis.nextEntry
-                    while (item != null) {
-                        val name = item.name ?: ""
-                        val lower = name.lowercase()
-                        if (!item.isDirectory && !lower.contains("__macosx/") &&
-                            validExts.any { lower.endsWith(it) }
-                        ) {
-                            val bytes = zis.readBytes()
-                            if (bytes.isNotEmpty()) found.add(name to bytes)
-                        }
-                        zis.closeEntry()
-                        item = zis.nextEntry
-                    }
-                }
-                if (found.isEmpty()) return null
-
-                val best = found.sortedWith(
-                    compareBy<Pair<String, ByteArray>>(
-                        { if (entry.isTv && !matchesEpisodeHint(it.first, entry.season, entry.episode)) 1 else 0 },
-                        {
-                            when {
-                                it.first.endsWith(".srt", true) -> 0
-                                it.first.endsWith(".vtt", true) -> 1
-                                else -> 2
-                            }
-                        }
-                    )
-                ).first()
-                val mime = if (best.first.endsWith(".vtt", true)) {
-                    "text/vtt; charset=utf-8"
-                } else {
-                    "application/x-subrip; charset=utf-8"
-                }
-                return mime to best.second
-            }
-
-            val head = zipBytes.take(150).toByteArray().toString(Charsets.UTF_8).trimStart()
-            if (head.startsWith("<!doctype", true) || head.startsWith("<html", true)) return null
-            val mime = if (head.contains("WEBVTT", true)) {
-                "text/vtt; charset=utf-8"
-            } else {
-                "application/x-subrip; charset=utf-8"
-            }
-            return mime to zipBytes
-        }
-
-        private fun matchesEpisodeHint(fileName: String, season: Int?, episode: Int?): Boolean {
-            if (season == null || episode == null) return true
-            val lower = fileName.lowercase()
-            val season2 = season.toString().padStart(2, '0')
-            val episode2 = episode.toString().padStart(2, '0')
-            return listOf(
-                "s${season2}e${episode2}", "s${season}e${episode2}", "s${season2}e${episode}",
-                "${season}x${episode2}", "${season2}x${episode2}",
-                "episode.${episode2}", "episode_${episode2}", "ep${episode2}"
-            ).any { lower.contains(it) }
-        }
-
-        private fun downloadBlocking(url: String, headers: Map<String, String>): ByteArray? {
-            var current = url
+            var current = entry.zipUrl
+            var bytes: ByteArray? = null
             for (hop in 0..3) {
-                var connection: HttpURLConnection? = null
+                var conn: HttpURLConnection? = null
                 try {
-                    connection = (URL(current).openConnection() as HttpURLConnection).apply {
+                    conn = (URL(current).openConnection() as HttpURLConnection).apply {
                         instanceFollowRedirects = false
-                        connectTimeout = 12_000
+                        connectTimeout = 10_000
                         readTimeout = 12_000
                         requestMethod = "GET"
-                        headers.forEach { (key, value) -> setRequestProperty(key, value) }
+                        setRequestProperty("User-Agent", entry.ua)
+                        setRequestProperty("Referer", "https://subdl.com/")
                     }
-                    val code = connection.responseCode
+                    val code = conn.responseCode
                     if (code in 300..399) {
-                        val location = connection.getHeaderField("Location")?.trim()
-                        if (!location.isNullOrBlank()) {
-                            current = if (location.startsWith("http", true)) {
-                                location
-                            } else {
-                                URL(URL(current), location).toString()
-                            }
+                        val loc = conn.getHeaderField("Location")?.trim()
+                        if (!loc.isNullOrBlank()) {
+                            current = if (loc.startsWith("http", true)) loc else URL(URL(current), loc).toString()
                             continue
                         }
                     }
-                    if (code in 200..299) return connection.inputStream.use { it.readBytes() }
-                    return null
+                    if (code in 200..299) bytes = conn.inputStream.use { it.readBytes() }
+                    break
                 } catch (_: Exception) {
-                    return null
+                    break
                 } finally {
-                    connection?.disconnect()
+                    conn?.disconnect()
                 }
             }
-            return null
-        }
-    }
-
-    private suspend fun queryOpenSubtitlesRest(
-        ref: SubtitleMediaRef,
-        imdbId: String
-    ): List<SubtitleCandidate> {
-        if (imdbId.isBlank()) return emptyList()
-        val cleanId = imdbId.removePrefix("tt").trimStart('0').ifEmpty { imdbId.removePrefix("tt") }
-        val headers = mapOf("User-Agent" to "trailers.to-UA", "X-User-Agent" to "trailers.to-UA")
-
-        return listOf("vie" to "Vietnamese", "eng" to "English").amap { (languageCode, fallback) ->
-            val output = mutableListOf<SubtitleCandidate>()
-            runCatching {
-                val url = if (ref.type == "tv" && ref.season != null && ref.episode != null) {
-                    "https://rest.opensubtitles.org/search/episode-${ref.episode}/imdbid-$cleanId/season-${ref.season}/sublanguageid-$languageCode"
-                } else {
-                    "https://rest.opensubtitles.org/search/imdbid-$cleanId/sublanguageid-$languageCode"
-                }
-                val text = app.get(url, headers = headers, timeout = 8L).text.trim()
-                if (!text.startsWith("[")) return@runCatching
-                val array = JSONArray(text)
-                val items = (0 until array.length()).mapNotNull { array.optJSONObject(it) }
-                    .sortedBy { item ->
-                        if (item.optString("SubFormat", "").lowercase() in listOf("srt", "vtt")) 0 else 1
+            val raw = bytes ?: return null
+            if (raw.size >= 4 && raw[0] == 0x50.toByte() && raw[1] == 0x4B.toByte()) {
+                val exts = listOf(".srt", ".vtt", ".ass", ".ssa")
+                val collected = ArrayList<Pair<String, ByteArray>>()
+                ZipInputStream(ByteArrayInputStream(raw)).use { zis ->
+                    var ze = zis.nextEntry
+                    while (ze != null) {
+                        val n = ze.name ?: ""
+                        val l = n.lowercase()
+                        if (!ze.isDirectory && !l.contains("__macosx/") && exts.any { l.endsWith(it) }) {
+                            val d = zis.readBytes()
+                            if (d.isNotEmpty()) collected.add(n to d)
+                        }
+                        zis.closeEntry()
+                        ze = zis.nextEntry
                     }
-
-                for (item in items.take(6)) {
-                    val raw = item.optString("SubDownloadLink", "").trim()
-                    if (!raw.startsWith("http")) continue
-                    val direct = raw
-                        .replace("/filead/", "/subencoding-utf8/filead/")
-                        .replace("/file/", "/subencoding-utf8/file/")
-                        .removeSuffix(".gz")
-                    output.add(
-                        SubtitleCandidate(
-                            "OpenSubtitles",
-                            item.optString("LanguageName", fallback).trim(),
-                            appendSubExtFragment(direct, item.optString("SubFormat", "srt")),
-                            item.optString("MovieReleaseName", "").trim()
-                        )
+                }
+                if (collected.isEmpty()) return null
+                val s2 = entry.season?.toString()?.padStart(2, '0')
+                val e2 = entry.episode?.toString()?.padStart(2, '0')
+                val best = collected.sortedWith(
+                    compareBy<Pair<String, ByteArray>>(
+                        {
+                            if (!entry.isTv || s2 == null || e2 == null) 0
+                            else {
+                                val fn = it.first.lowercase()
+                                val match = fn.contains("s${s2}e${e2}") || fn.contains("s${entry.season}e${e2}") ||
+                                    fn.contains("${entry.season}x${e2}") || fn.contains("ep${e2}") || fn.contains("e${e2}")
+                                if (match) 0 else 1
+                            }
+                        },
+                        { if (it.first.lowercase().endsWith(".srt")) 0 else 1 }
                     )
-                }
+                ).first()
+                val mime = if (best.first.lowercase().endsWith(".vtt")) "text/vtt; charset=utf-8" else "application/x-subrip; charset=utf-8"
+                return mime to best.second
             }
-            output
-        }.flatten()
+            val head = raw.take(150).toByteArray().toString(Charsets.UTF_8).trimStart()
+            if (head.startsWith("<")) return null
+            val mime = if (head.contains("WEBVTT", true)) "text/vtt; charset=utf-8" else "application/x-subrip; charset=utf-8"
+            return mime to raw
+        }
     }
 
-    private suspend fun queryOpenSubtitlesStremio(
-        ref: SubtitleMediaRef,
-        imdbId: String
-    ): List<SubtitleCandidate> {
-        if (imdbId.isBlank()) return emptyList()
-        val url = if (ref.type == "tv") {
-            "https://opensubtitles-v3.strem.io/subtitles/series/$imdbId:${ref.season ?: 1}:${ref.episode ?: 1}.json"
-        } else {
-            "https://opensubtitles-v3.strem.io/subtitles/movie/$imdbId.json"
-        }
-
-        val output = mutableListOf<SubtitleCandidate>()
-        runCatching {
-            val text = app.get(url, headers = mapOf("User-Agent" to UA), timeout = 8L).text.trim()
-            if (!text.startsWith("{")) return@runCatching
-            val array = JSONObject(text).optJSONArray("subtitles") ?: return@runCatching
-            val vietnamese = mutableListOf<SubtitleCandidate>()
-            val english = mutableListOf<SubtitleCandidate>()
-
-            for (i in 0 until array.length()) {
-                val item = array.optJSONObject(i) ?: continue
-                val subUrl = item.optString("url", "").trim()
-                if (!subUrl.startsWith("http")) continue
-                val language = item.optString("lang", "").lowercase()
-                val release = item.optString("releaseGroup", "").ifBlank {
-                    item.optString("movieReleaseName", "")
-                }.trim()
-                val candidate = SubtitleCandidate(
-                    "OpenSubtitles-V3",
-                    if (language == "vie" || language == "vi") "Vietnamese" else "English",
-                    appendSubExtFragment(subUrl),
-                    release
-                )
-                when (language) {
-                    "vie", "vi" -> if (vietnamese.size < 5) vietnamese.add(candidate)
-                    "eng", "en" -> if (english.size < 5) english.add(candidate)
-                }
-            }
-            output.addAll(vietnamese)
-            output.addAll(english)
-        }
-        return output
+    private fun resolveSubdlKey(): String {
+        val ctx = HiCineSubtitleStore.getAppContext() ?: CommonActivity.activity?.applicationContext
+        val saved = ctx?.let {
+            runCatching {
+                it.getSharedPreferences(HiCineSubtitleStore.PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(HiCineSubtitleStore.KEY_SUBDL_API, "")?.trim().orEmpty()
+            }.getOrDefault("")
+        }.orEmpty()
+        return saved.ifBlank { HICINE_DEFAULT_SUBDL_KEY }
     }
 
-    private suspend fun querySubdl(
-        ref: SubtitleMediaRef,
-        imdbId: String,
-        apiKey: String,
-        dbg: Dbg
-    ): List<SubtitleCandidate> {
-        if (apiKey.isBlank() || (imdbId.isBlank() && ref.tmdbId <= 0)) return emptyList()
-        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
-        val idParam = if (imdbId.startsWith("tt")) {
-            "imdb_id=${URLEncoder.encode(imdbId, "UTF-8")}"
-        } else {
-            "tmdb_id=${ref.tmdbId}"
-        }
-        val queryUrl = if (ref.type == "tv") {
-            "https://api.subdl.com/api/v1/subtitles?api_key=$encodedKey&$idParam&type=tv&season_number=${ref.season ?: 1}&episode_number=${ref.episode ?: 1}&languages=VI,EN"
-        } else {
-            "https://api.subdl.com/api/v1/subtitles?api_key=$encodedKey&$idParam&type=movie&languages=VI,EN"
-        }
-
-        val output = mutableListOf<SubtitleCandidate>()
-        runCatching {
-            val response = app.get(
-                queryUrl,
-                headers = mapOf("User-Agent" to UA, "Accept" to "application/json"),
-                timeout = 10L
-            )
-            if (response.code !in 200..299) {
-                dbg.log("SubDL HTTP ${response.code}: ${response.text.take(120)}")
-                return@runCatching
-            }
-            val json = JSONObject(response.text)
-            if (!json.optBoolean("status", false)) {
-                dbg.log("SubDL status=false: ${json.optString("error")}")
-                return@runCatching
-            }
-            val subtitles = json.optJSONArray("subtitles") ?: return@runCatching
-            val viItems = mutableListOf<JSONObject>()
-            val enItems = mutableListOf<JSONObject>()
-            for (i in 0 until subtitles.length()) {
-                val item = subtitles.optJSONObject(i) ?: continue
-                val language = item.optString("language", "").lowercase()
-                if (language.contains("vietnam") || language == "vi" || language == "vie") {
-                    viItems.add(item)
-                } else if (language.contains("english") || language == "en" || language == "eng") {
-                    enItems.add(item)
-                }
-            }
-
-            val groups = listOf(
-                "Vietnamese" to viItems.sortedBy { if (it.optBoolean("hi", false)) 1 else 0 }.take(5),
-                "English" to enItems.sortedBy { if (it.optBoolean("hi", false)) 1 else 0 }.take(5)
-            )
-            for ((language, items) in groups) {
-                for (item in items) {
-                    val rawPath = item.optString("url", "").trim()
-                    if (rawPath.isBlank()) continue
-                    val zipUrl = when {
-                        rawPath.startsWith("http", true) -> rawPath
-                        rawPath.startsWith("/") -> "https://dl.subdl.com$rawPath"
-                        else -> "https://dl.subdl.com/$rawPath"
-                    }
-                    val localUrl = HiCineSubdlProxy.register(
-                        zipUrl, ref.type == "tv", ref.season, ref.episode, UA
-                    ) ?: continue
-                    val release = item.optString("release_name", "").ifBlank {
-                        item.optString("name", "")
-                    }.trim()
-                    output.add(SubtitleCandidate("SubDL", language, localUrl, release))
-                }
-            }
-        }.onFailure { dbg.err("querySubdl", it) }
-        return output
-    }
-
-    private suspend fun fetchSubtitleList(
-        ref: SubtitleMediaRef,
-        imdbId: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        dbg: Dbg
+    private suspend fun fetchSubtitles(
+        match: TmdbMatch?,
+        titleHint: String,
+        yearHint: Int?,
+        isTv: Boolean,
+        season: Int,
+        episode: Int,
+        subtitleCallback: (SubtitleFile) -> Unit
     ): Int {
-        val results = listOf(0, 1, 2).amap { index ->
-            when (index) {
-                0 -> queryOpenSubtitlesRest(ref, imdbId)
-                1 -> queryOpenSubtitlesStremio(ref, imdbId)
-                else -> querySubdl(ref, imdbId, SUBDL_API_KEY, dbg)
+        val imdbId = match?.imdbId.orEmpty()
+        val tmdbId = match?.tmdbId ?: 0
+        val cleanTitle = match?.title?.ifBlank { cleanTitle(titleHint) } ?: cleanTitle(titleHint)
+        val subdlKey = resolveSubdlKey()
+
+        val allCands = listOf(0, 1, 2).amap { mode ->
+            val list = ArrayList<SubCandidate>()
+            when (mode) {
+                0 -> {
+                    // OpenSubtitles REST
+                    if (imdbId.startsWith("tt")) {
+                        val cleanId = imdbId.removePrefix("tt").trimStart('0').ifEmpty { imdbId.removePrefix("tt") }
+                        val osHdr = mapOf("User-Agent" to "trailers.to-UA", "X-User-Agent" to "trailers.to-UA")
+                        for ((code, lbl) in listOf("vie" to "Vietnamese", "eng" to "English")) {
+                            runCatching {
+                                val u = if (isTv && season > 0 && episode > 0) {
+                                    "https://rest.opensubtitles.org/search/episode-$episode/imdbid-$cleanId/season-$season/sublanguageid-$code"
+                                } else {
+                                    "https://rest.opensubtitles.org/search/imdbid-$cleanId/sublanguageid-$code"
+                                }
+                                val body = httpGetText(u, osHdr)?.trim().orEmpty()
+                                if (!body.startsWith("[")) return@runCatching
+                                val arr = JSONArray(body)
+                                var added = 0
+                                for (i in 0 until arr.length()) {
+                                    if (added >= 3) break
+                                    val o = arr.optJSONObject(i) ?: continue
+                                    val raw = o.optString("SubDownloadLink", "").trim()
+                                    if (!raw.startsWith("http")) continue
+                                    val direct = raw.replace("/filead/", "/subencoding-utf8/filead/")
+                                        .replace("/file/", "/subencoding-utf8/file/")
+                                        .removeSuffix(".gz")
+                                    val fmt = o.optString("SubFormat", "srt")
+                                    val rel = o.optString("MovieReleaseName", "").trim().take(24)
+                                    val name = if (rel.isNotBlank()) "$lbl • OpenSubtitles ($rel)" else "$lbl • OpenSubtitles"
+                                    list.add(SubCandidate(name, appendSubExtFragment(direct, fmt)))
+                                    added++
+                                }
+                            }
+                        }
+                    }
+                }
+                1 -> {
+                    // OpenSubtitles Stremio V3
+                    if (imdbId.startsWith("tt")) {
+                        runCatching {
+                            val u = if (isTv && season > 0 && episode > 0) {
+                                "https://opensubtitles-v3.strem.io/subtitles/series/$imdbId:$season:$episode.json"
+                            } else {
+                                "https://opensubtitles-v3.strem.io/subtitles/movie/$imdbId.json"
+                            }
+                            val body = httpGetText(u, mapOf("User-Agent" to ua))?.trim().orEmpty()
+                            if (!body.startsWith("{")) return@runCatching
+                            val arr = JSONObject(body).optJSONArray("subtitles") ?: return@runCatching
+                            var vi = 0
+                            var en = 0
+                            for (i in 0 until arr.length()) {
+                                val o = arr.optJSONObject(i) ?: continue
+                                val su = o.optString("url", "").trim()
+                                if (!su.startsWith("http")) continue
+                                val l = o.optString("lang", "").lowercase()
+                                val rel = o.optString("releaseGroup", "").trim().take(24)
+                                when {
+                                    (l == "vie" || l == "vi") && vi < 3 -> {
+                                        val lbl = if (rel.isNotBlank()) "Vietnamese • OS-V3 ($rel)" else "Vietnamese • OS-V3"
+                                        list.add(SubCandidate(lbl, appendSubExtFragment(su, "srt")))
+                                        vi++
+                                    }
+                                    (l == "eng" || l == "en") && en < 3 -> {
+                                        val lbl = if (rel.isNotBlank()) "English • OS-V3 ($rel)" else "English • OS-V3"
+                                        list.add(SubCandidate(lbl, appendSubExtFragment(su, "srt")))
+                                        en++
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    // SubDL (API key nếu có, hoặc scrape trang subdl.com miễn phí)
+                    runCatching {
+                        if (subdlKey.isNotBlank() && (imdbId.startsWith("tt") || tmdbId > 0)) {
+                            val idParam = if (imdbId.startsWith("tt")) "imdb_id=$imdbId" else "tmdb_id=$tmdbId"
+                            val apiUrl = if (isTv && season > 0 && episode > 0) {
+                                "https://api.subdl.com/api/v1/subtitles?api_key=${URLEncoder.encode(subdlKey, "UTF-8")}&$idParam&type=tv&season_number=$season&episode_number=$episode&languages=VI,EN"
+                            } else {
+                                "https://api.subdl.com/api/v1/subtitles?api_key=${URLEncoder.encode(subdlKey, "UTF-8")}&$idParam&type=movie&languages=VI,EN"
+                            }
+                            val j = httpGetJson(apiUrl)
+                            val subs = j?.optJSONArray("subtitles")
+                            if (subs != null) {
+                                var vi = 0
+                                var en = 0
+                                for (i in 0 until subs.length()) {
+                                    val o = subs.optJSONObject(i) ?: continue
+                                    val l = o.optString("language", "").lowercase()
+                                    val isVi = l.contains("vietnam") || l == "vi" || l == "vie"
+                                    val isEn = l.contains("english") || l == "en" || l == "eng"
+                                    if ((isVi && vi >= 3) || (isEn && en >= 3) || (!isVi && !isEn)) continue
+                                    val rp = o.optString("url", "").trim()
+                                    if (rp.isBlank()) continue
+                                    val fullZip = when {
+                                        rp.startsWith("http", true) -> rp
+                                        rp.startsWith("/") -> "https://dl.subdl.com$rp"
+                                        else -> "https://dl.subdl.com/$rp"
+                                    }
+                                    val px = HiCineSubdlZipProxy.register(
+                                        fullZip,
+                                        isTv,
+                                        season.takeIf { it > 0 },
+                                        episode.takeIf { it > 0 },
+                                        ua
+                                    ) ?: continue
+                                    if (isVi) {
+                                        vi++
+                                        list.add(SubCandidate("Vietnamese • SubDL #$vi", px))
+                                    } else {
+                                        en++
+                                        list.add(SubCandidate("English • SubDL #$en", px))
+                                    }
+                                }
+                            }
+                        }
+
+                        if (list.isEmpty()) {
+                            val searchQueries = listOfNotNull(
+                                imdbId.takeIf { it.startsWith("tt") },
+                                if (cleanTitle.isNotBlank() && yearHint != null) "$cleanTitle $yearHint" else null,
+                                cleanTitle.takeIf { it.isNotBlank() }
+                            ).distinct()
+                            var pageBase: String? = null
+                            for (sq in searchQueries) {
+                                val html = httpGetText("https://subdl.com/search/${URLEncoder.encode(sq, "UTF-8")}") ?: continue
+                                val cands = Regex("href=\"(https://subdl\\.com/subtitle/sd[^\"'\\s]+|/subtitle/sd[^\"'\\s]+)\"")
+                                    .findAll(html)
+                                    .map { m ->
+                                        val u = m.groupValues[1]
+                                        if (u.startsWith("http")) u else "https://subdl.com$u"
+                                    }.distinct().toList()
+                                if (cands.isNotEmpty()) {
+                                    pageBase = cands.firstOrNull { isTv && it.contains("/tv/") }
+                                        ?: cands.firstOrNull { !isTv && !it.contains("/tv/") }
+                                        ?: cands.first()
+                                    break
+                                }
+                            }
+                            if (!pageBase.isNullOrBlank()) {
+                                val base = pageBase.trimEnd('/')
+                                for ((langPath, langName) in listOf("vietnamese" to "Vietnamese", "english" to "English")) {
+                                    val html = httpGetText("$base/$langPath") ?: continue
+                                    val dlLinks = Regex("href=\"(https://dl\\.subdl\\.com/subtitle/[^\"'\\s]+)\"")
+                                        .findAll(html).map { it.groupValues[1] }.distinct().take(2).toList()
+                                    for ((idx, dl) in dlLinks.withIndex()) {
+                                        val px = HiCineSubdlZipProxy.register(
+                                            dl,
+                                            isTv,
+                                            season.takeIf { it > 0 },
+                                            episode.takeIf { it > 0 },
+                                            ua
+                                        ) ?: continue
+                                        list.add(SubCandidate("$langName • SubDL #${idx + 1}", px))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
+            list
         }.flatten()
 
-        val seen = HashSet<String>()
+        val seenUrls = HashSet<String>()
         var count = 0
-        for (candidate in results) {
-            if (!seen.add(candidate.url)) continue
-            val label = "${candidate.langLabel} • ${candidate.source}" +
-                if (candidate.releaseHint.isNotBlank()) " (${candidate.releaseHint.take(28)})" else ""
-            subtitleCallback.invoke(SubtitleFile(label, candidate.url))
+        for (c in allCands) {
+            if (!seenUrls.add(c.url)) continue
+            subtitleCallback.invoke(SubtitleFile(c.label, c.url))
             count++
         }
-        dbg.log("Đã nạp $count phụ đề OpenSubtitles/SubDL (IMDb=${imdbId.ifBlank { "không có" }}, TMDB=${ref.tmdbId})")
         return count
     }
 
-    /** Tìm và nạp phụ đề theo metadata chi tiết của HiCine. */
-    private suspend fun loadSubtitlesForMedia(
-        details: JsonNode,
+    // =========================================================================
+    // Link Resolution: hicine.help (/hapi) + Legacy Worker Fallback
+    // =========================================================================
+
+    private data class HelpGroupSpec(
+        val k: String,
+        val quality: String,
+        val size: String,
+        val langLabel: String,
+        val season: Int,
+        val head: String
+    )
+
+    private fun findBestHelpIdBySearch(titleHint: String, yearHint: Int?, isTv: Boolean): String? {
+        val clean = cleanTitle(titleHint)
+        if (clean.isBlank()) return null
+        val json = httpGetJson("$HICINE_HELP_ORIGIN/hapi/search?q=${URLEncoder.encode(clean, "UTF-8")}&page=1")
+            ?: return null
+        val items = json.optJSONArray("items") ?: return null
+        val targetNorm = normalizeTitleForMatch(clean)
+        val wantKind = if (isTv) "series" else "movie"
+
+        var bestId: String? = null
+        var bestScore = -1
+        for (i in 0 until items.length()) {
+            val o = items.optJSONObject(i) ?: continue
+            val id = o.optString("id", "").trim()
+            if (id.isBlank()) continue
+            val itemTitleNorm = normalizeTitleForMatch(o.optString("title", ""))
+            val itemKind = o.optString("kind", "").lowercase()
+            val itemYear = o.optInt("year", 0).takeIf { it > 1900 }
+                ?: extractYear(o.optString("full", ""))
+
+            var score = 0
+            if (itemTitleNorm == targetNorm) score += 100
+            else if (itemTitleNorm.contains(targetNorm) || targetNorm.contains(itemTitleNorm)) score += 60
+            else {
+                val targetWords = targetNorm.split(' ').filter { it.length >= 2 }.toSet()
+                val itemWords = itemTitleNorm.split(' ').filter { it.length >= 2 }.toSet()
+                val overlap = targetWords.intersect(itemWords).size
+                if (overlap == 0) continue
+                score += overlap * 15
+            }
+            if (itemKind == wantKind) score += 30
+            if (yearHint != null && itemYear != null) {
+                if (itemYear == yearHint) score += 40
+                else if (kotlin.math.abs(itemYear - yearHint) <= 1) score += 10
+                else score -= 30
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestId = id
+            }
+        }
+        return if (bestScore >= 50) bestId else null
+    }
+
+    private fun canonicalCdnDedupeKey(url: String): String {
+        val clean = url.substringBefore('#')
+        val uri = runCatching { URI(clean) }.getOrNull() ?: return clean
+        val host = uri.host?.lowercase().orEmpty()
+        val path = uri.path.orEmpty()
+        if (host.contains("r2.dev") || host.contains("r2.cloudflarestorage.com")) {
+            return "r2:$host$path"
+        }
+        if (host.contains("pixeldrain.")) {
+            return "pixel:${path.substringAfterLast('/')}"
+        }
+        return clean
+    }
+
+    private fun convertPixelDrainDirect(url: String): String {
+        val m = Regex("""^https?://(pixeldrain\.[a-z]+)/(?:u|api/file)/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
+            .find(url) ?: return url
+        return "https://${m.groupValues[1]}/api/file/${m.groupValues[2]}"
+    }
+
+    private suspend fun resolveViaHelpApi(
+        helpId: String,
+        isTv: Boolean,
         season: Int,
         episode: Int,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        dbg: Dbg
+        emittedUrls: MutableSet<String>,
+        emittedCanonKeys: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
     ): Int {
-        val title = cleanTitle(details.s("title"))
-        if (title.isBlank()) {
-            dbg.log("Bỏ qua phụ đề: bản ghi HiCine không có tiêu đề")
-            return 0
-        }
-        val isTv = season > 0 && episode > 0
-        val type = if (isTv) "tv" else "movie"
-        val year = yearOf(details)
-        var tmdbId = 0
-        var imdbId = extractImdbId(details.toString())
+        val detail = titleCache[helpId]
+            ?: httpGetJson("$HICINE_HELP_ORIGIN/hapi/t?c=${URLEncoder.encode(helpId, "UTF-8")}")
+                ?.also { titleCache[helpId] = it }
+            ?: return 0
 
-        if (imdbId.isBlank()) {
-            val identity = resolveSubtitleIdentity(title, year, type)
-            if (identity != null) {
-                tmdbId = identity.tmdbId
-                imdbId = identity.imdbId
-                dbg.log("TMDB match: '$title' -> $tmdbId IMDb=${imdbId.ifBlank { "không có" }}")
-            } else {
-                dbg.log("Không tìm được TMDB/IMDb ID cho '$title'${year?.let { " ($it)" } ?: ""}")
-            }
+        val groupsArr = detail.optJSONArray("groups") ?: return 0
+        val allGroups = ArrayList<HelpGroupSpec>()
+        for (i in 0 until groupsArr.length()) {
+            val g = groupsArr.optJSONObject(i) ?: continue
+            val k = g.optString("k", "").trim()
+            if (k.isBlank()) continue
+            val head = g.optString("head", "")
+            val q = g.optString("quality", "").ifBlank { extractQualityLabel(head) }.ifBlank { "HD" }
+            val sz = g.optString("size", "").ifBlank { extractSizeLabel(head) }
+            val langLbl = extractLangLabel(head)
+            val sNum = g.optInt("season", 0)
+            allGroups.add(HelpGroupSpec(k, q, sz, langLbl, sNum, head))
         }
 
-        if (tmdbId <= 0 && imdbId.isBlank()) return 0
-        val ref = SubtitleMediaRef(
-            type = type,
-            tmdbId = tmdbId,
-            season = season.takeIf { isTv },
-            episode = episode.takeIf { isTv }
+        val matchingGroups = if (isTv && season > 0) {
+            allGroups.filter { it.season == season }.ifEmpty { allGroups }
+        } else {
+            allGroups
+        }.sortedWith(
+            compareBy<HelpGroupSpec>(
+                { langTier(it.langLabel) },
+                { -qualityRank(it.quality) }
+            )
+        ).take(6)
+
+        if (matchingGroups.isEmpty()) return 0
+        ClipboardLogger.logAndCopy(
+            "HiCine-Help",
+            "id=$helpId groups=${matchingGroups.size} (${matchingGroups.joinToString { it.quality }})"
         )
-        return fetchSubtitleList(ref, imdbId, subtitleCallback, dbg)
-    }
 
-    // ---------------------------------------------------------------- load
-    private fun parseUrl(url: String): Triple<String, String, String>? {
-        val m = Regex("/api/([a-z_\\-]+)/(\\d+)").find(url) ?: return null
-        val ct = pathToCt[m.groupValues[1].lowercase()] ?: return null
-        return Triple(ct, m.groupValues[2], detailUrl(ct, m.groupValues[2]))
-    }
+        // Bước 1: Fetch /hapi/g cho các quality groups song song
+        data class HostTask(val group: HelpGroupSpec, val hostId: String, val hostK: String)
 
-    private suspend fun tmdb(title: String, year: Int?, tv: Boolean, poster: String): Triple<String, Double?, String?>? {
-        return try {
-            val kind = if (tv) "tv" else "movie"
-            val q = title.replace(Regex("\\s*\\(\\d{4}\\)\\s*$"), "").trim()
-            if (q.isEmpty()) return null
-            val d = getJson("https://api.themoviedb.org/3/search/$kind?api_key=$TMDB_KEY&query=" +
-                URLEncoder.encode(q, "UTF-8"))
-            val list = arr(d.get("results") ?: return null)
-            val key = Regex("/([A-Za-z0-9]{20,})\\.(?:webp|jpe?g|png)").find(poster)?.groupValues?.get(1)
-            var hit = key?.let { k -> list.firstOrNull { it.s("poster_path").contains(k) } }
-            if (hit == null && year != null) {
-                hit = list.firstOrNull { (it.s("release_date").ifEmpty { it.s("first_air_date") }).take(4) == year.toString() }
-            }
-            if (hit == null) return null
-            val bd = hit.s("backdrop_path")
-            Triple(hit.s("overview"), hit.get("vote_average")?.asDouble(),
-                if (bd.isNotEmpty()) "https://image.tmdb.org/t/p/w1280$bd" else null)
-        } catch (e: Throwable) {
-            if (e is java.util.concurrent.CancellationException) throw e
-            null
-        }
-    }
-
-    override suspend fun load(url: String): LoadResponse? {
-        val dbg = Dbg("load")
-        try {
-            val p = parseUrl(url) ?: throw Exception("URL HiCine không nhận ra: $url")
-            val (ct, id, durl) = p
-            val det = getJson(durl)
-            if (det.has("error")) throw Exception("API: ${det.s("error")}")
-            val type = cols[ct]!!.type
-            val title = cleanTitle(det.s("title"))
-            val poster = fixImg(det.s("featured_image").ifEmpty { det.s("poster") })
-            val year = yearOf(det)
-            var plot = stripTags(det.s("content").ifEmpty { det.s("excerpt") })
-            val tags = det.s("categories").split(",").map { it.trim() }
-                .filter { it.isNotEmpty() && !Regex("^(\\d{3,4}p|\\d{4}|featured)$", RegexOption.IGNORE_CASE).matches(it) }
-            var score: Double? = null
-            var backdrop: String? = null
-            if (plot.isEmpty()) {
-                val tm = tmdb(title, year, type != TvType.Movie, poster)
-                if (tm != null) {
-                    plot = tm.first
-                    score = tm.second
-                    backdrop = tm.third
-                }
-            }
-
-            // ---- tập phim
-            val episodes = ArrayList<Episode>()
-            for (s in 1..20) {
-                val txt = det.s("season_$s")
-                if (txt.isEmpty()) continue
-                for (e in parseSeasonEpisodes(txt)) {
-                    episodes.add(newEpisode("$durl|||$s|||${e.num}") {
-                        this.name = "Episode ${e.num}"
-                        this.season = s
-                        this.episode = e.num
-                        this.posterUrl = poster.ifEmpty { null }
-                    })
-                }
-            }
-            dbg.log("load $ct/$id title=$title eps=${episodes.size} movieLinks=${parseMovieLinks(det.s("links")).size}")
-
-            val isSeries = episodes.isNotEmpty() && type != TvType.Movie
-            return if (isSeries || (episodes.isNotEmpty() && parseMovieLinks(det.s("links")).isEmpty())) {
-                newTvSeriesLoadResponse(title, durl, if (type == TvType.Movie) TvType.TvSeries else type, episodes) {
-                    this.posterUrl = poster.ifEmpty { null }
-                    this.backgroundPosterUrl = backdrop ?: poster.ifEmpty { null }
-                    this.year = year
-                    this.plot = plot.ifEmpty { null }
-                    this.tags = tags
-                }
+        val hostTasks = matchingGroups.amap { grp ->
+            val gJson = httpGetJson("$HICINE_HELP_ORIGIN/hapi/g?k=${URLEncoder.encode(grp.k, "UTF-8")}")
+                ?: return@amap emptyList<HostTask>()
+            val items = gJson.optJSONArray("items") ?: return@amap emptyList<HostTask>()
+            var epItem: JSONObject? = null
+            if (!isTv || episode <= 0) {
+                epItem = items.optJSONObject(0)
             } else {
-                if (parseMovieLinks(det.s("links")).isEmpty()) {
-                    plot = (if (plot.isEmpty()) "" else "$plot\n\n") + "⚠ Chưa có link cho phim này trên HiCine."
-                }
-                newMovieLoadResponse(title, durl, TvType.Movie, "$durl|||0|||0") {
-                    this.posterUrl = poster.ifEmpty { null }
-                    this.backgroundPosterUrl = backdrop ?: poster.ifEmpty { null }
-                    this.year = year
-                    this.plot = plot.ifEmpty { null }
-                    this.tags = tags
+                for (j in 0 until items.length()) {
+                    val it = items.optJSONObject(j) ?: continue
+                    if (it.optInt("ep", -1) == episode) {
+                        epItem = it
+                        break
+                    }
                 }
             }
-        } catch (e: Throwable) {
-            if (e is java.util.concurrent.CancellationException) throw e
-            dbg.err("load", e)
-            dbg.copy("load lỗi")
-            return null
-        }
-    }
-
-    // ---------------------------------------------------------------- links
-    private suspend fun goPixel(goUrl: String, dbg: Dbg): String? {
-        return try {
-            val r = app.get(goUrl, headers = mapOf("User-Agent" to UA, "Range" to "bytes=0-0"), timeout = 10L)
-            val fin = r.okhttpResponse.request.url.toString()
-            val m = Regex("^https?://(pixeldrain\\.[a-z]+)/(?:u|api/file)/([A-Za-z0-9]+)").find(fin)
-            if (m != null) "https://${m.groupValues[1]}/api/file/${m.groupValues[2]}" else {
-                dbg.log("pixel final=${fin.take(80)}")
-                null
+            val hosts = epItem?.optJSONArray("hosts") ?: return@amap emptyList<HostTask>()
+            val tasks = ArrayList<HostTask>()
+            for (j in 0 until hosts.length()) {
+                val h = hosts.optJSONObject(j) ?: continue
+                val hid = h.optString("id", "").lowercase()
+                val hk = h.optString("k", "").trim()
+                if (hk.isBlank()) continue
+                // Ưu tiên vcloud & gdirect (trực tiếp R2, GoogleUserContent, PixelDrain)
+                if (hid == "vcloud" || hid == "gdirect") {
+                    tasks.add(HostTask(grp, hid, hk))
+                }
             }
-        } catch (e: Throwable) {
-            if (e is java.util.concurrent.CancellationException) throw e
-            dbg.log("pixel lỗi ${e.message}")
-            null
-        }
-    }
+            tasks
+        }.flatten()
 
-    private suspend fun resolve(
-        t: Target, dbg: Dbg, allowFallback: Boolean, callback: (ExtractorLink) -> Unit
-    ): Int {
-        val qi = t.workerUrl.indexOf('?')
-        if (qi < 0) return 0
-        val base = t.workerUrl.substring(0, qi).trimEnd('/')
-        val vcloud = Regex("[?&]vcloud=([^&]+)").find(t.workerUrl)?.groupValues?.get(1)
-            ?.let { java.net.URLDecoder.decode(it, "UTF-8") } ?: return 0
-        val d = getJson("$base/api/links?vcloud=" + URLEncoder.encode(vcloud, "UTF-8"))
-        val tokens = d.get("tokens")
-        if (tokens == null || !tokens.isObject || tokens.size() == 0) {
-            dbg.log("link chết: ${vcloud.takeLast(14)}")
-            return 0
-        }
-        var keys = tokens.fieldNames().asSequence().toList()
-        if (!allowFallback) keys = keys.filter { it !in SKIP_SERVERS }
-        keys = keys.sortedBy { val i = SERVER_PREF.indexOf(it); if (i < 0) 99 else i }
-        var n = 0
-        val size = t.size.ifEmpty { d.s("size") }
-        for (k in keys) {
-            val tk = tokens.get(k)
-            val ts = tk.s("ts")
-            val sig = tk.s("sig")
-            if (ts.isEmpty() || sig.isEmpty()) continue
-            var url = "$base/go?type=${URLEncoder.encode(k, "UTF-8")}&vcloud=${URLEncoder.encode(vcloud, "UTF-8")}" +
-                "&ts=${URLEncoder.encode(ts, "UTF-8")}&sig=${URLEncoder.encode(sig, "UTF-8")}"
-            if (k == "pixel") {
-                url = goPixel(url, dbg) ?: continue
+        if (hostTasks.isEmpty()) return 0
+
+        // Bước 2: Gọi /hapi/dl song song cho tất cả hosts
+        data class OptionTask(
+            val group: HelpGroupSpec,
+            val optId: String,
+            val optName: String,
+            val optKind: String,
+            val optK: String,
+            val fileSize: String
+        )
+
+        val optionTasks = hostTasks.amap { ht ->
+            val dlJson = httpGetJson("$HICINE_HELP_ORIGIN/hapi/dl?k=${URLEncoder.encode(ht.hostK, "UTF-8")}")
+                ?: return@amap emptyList<OptionTask>()
+            val dlSize = dlJson.optString("size", "").takeIf { it.isNotBlank() && it != "null" } ?: ht.group.size
+            val opts = dlJson.optJSONArray("options") ?: return@amap emptyList<OptionTask>()
+            val out = ArrayList<OptionTask>()
+            for (j in 0 until opts.length()) {
+                val o = opts.optJSONObject(j) ?: continue
+                val oid = o.optString("id", "").lowercase()
+                val ok = o.optString("k", "").trim()
+                val kind = o.optString("kind", "").lowercase()
+                if (ok.isBlank()) continue
+                if (kind == "direct" || oid == "pixel" || oid == "fsl" || oid == "fsl2" || oid == "ten" || oid == "server1" || oid == "gdirect") {
+                    val oname = o.optString("name", oid.uppercase()).ifBlank { oid.uppercase() }
+                    out.add(OptionTask(ht.group, oid, oname, kind, ok, dlSize))
+                }
             }
-            var label = SERVER_LABEL[k] ?: k.uppercase()
-            if (t.lang.isNotEmpty()) label += " • ${langLabel(t.lang)}"
-            if (t.quality != "auto" && t.quality.isNotEmpty()) label += " • ${t.quality}"
-            if (size.isNotEmpty()) label += " • $size"
-            val q = if (t.quality == "auto") Qualities.Unknown.value else qInt(t.quality)
-            callback(
-                newExtractorLink(name, label, url, ExtractorLinkType.VIDEO) {
-                    this.quality = q
-                    this.headers = mapOf("User-Agent" to UA)
+            out
+        }.flatten()
+
+        if (optionTasks.isEmpty()) return 0
+
+        // Bước 3: Resolve /hapi/go?k=... (no-redirect 302 Location) + HEAD verify song song
+        data class ResolvedStream(
+            val group: HelpGroupSpec,
+            val serverLabel: String,
+            val directUrl: String,
+            val fileSize: String
+        )
+
+        val resolvedList = optionTasks.amap { ot ->
+            val goUrl = "$HICINE_HELP_ORIGIN/hapi/go?k=${URLEncoder.encode(ot.optK, "UTF-8")}"
+            val rawLoc = resolveRedirectLocation(goUrl, "$HICINE_HELP_ORIGIN/") ?: return@amap null
+            val finalUrl = if (rawLoc.contains("pixeldrain.", ignoreCase = true)) {
+                convertPixelDrainDirect(rawLoc)
+            } else {
+                rawLoc
+            }
+            if (!finalUrl.startsWith("http", ignoreCase = true)) return@amap null
+            // Kiểm tra HEAD nhanh (không tải body) để chắc chắn link sống
+            val alive = httpHeadOk(finalUrl)
+            if (!alive && ot.optKind != "direct") return@amap null
+
+            val srvName = when (ot.optId) {
+                "fsl" -> "FSL"
+                "fsl2" -> "FSL v2"
+                "ten" -> "10Gbps"
+                "gdirect" -> "G-Direct"
+                "server1" -> "Server 1"
+                "pixel" -> "PixelDrain"
+                else -> ot.optName
+            }
+            ResolvedStream(ot.group, srvName, finalUrl, ot.fileSize)
+        }.filterNotNull()
+
+        var emitted = 0
+        for (rs in resolvedList) {
+            val canon = canonicalCdnDedupeKey(rs.directUrl)
+            if (!emittedUrls.add(rs.directUrl) || !emittedCanonKeys.add(canon)) continue
+
+            val parts = ArrayList<String>()
+            parts.add("HiCine")
+            parts.add(rs.group.quality)
+            parts.add(rs.serverLabel)
+            if (rs.group.langLabel.isNotBlank()) parts.add(rs.group.langLabel)
+            if (rs.fileSize.isNotBlank()) parts.add(rs.fileSize)
+            val displayName = parts.joinToString(" • ")
+
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = displayName,
+                    url = rs.directUrl,
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = ""
+                    this.quality = qualityValue(rs.group.quality)
+                    this.headers = mapOf("User-Agent" to ua)
                 }
             )
-            n++
+            ClipboardLogger.logAndCopy("Live (${rs.serverLabel})", "${rs.group.quality} -> ${rs.directUrl.take(120)}")
+            emitted++
         }
-        return n
+        return emitted
     }
+
+    // Legacy fallback cho workers.dev nếu hicine.help không có tựa phim
+    private data class LegacyTarget(
+        val workerUrl: String,
+        val quality: String,
+        val size: String,
+        val lang: String
+    )
+
+    private suspend fun resolveLegacyWorkers(
+        targets: List<LegacyTarget>,
+        emittedUrls: MutableSet<String>,
+        emittedCanonKeys: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ): Int {
+        if (targets.isEmpty()) return 0
+        val pref = listOf("fsl", "server1", "fsl2", "ten", "pixel")
+        val labels = mapOf(
+            "fsl" to "FSL",
+            "fsl2" to "FSL v2",
+            "ten" to "10Gbps",
+            "server1" to "Server 1",
+            "pixel" to "PixelDrain"
+        )
+
+        val candidates = targets.take(4).amap { t ->
+            val qi = t.workerUrl.indexOf('?')
+            if (qi < 0) return@amap emptyList<Triple<LegacyTarget, String, String>>()
+            val base = t.workerUrl.substring(0, qi).trimEnd('/')
+            val vcloud = extractQueryParam(t.workerUrl, "vcloud") ?: return@amap emptyList()
+            val apiUrl = "$base/api/links?vcloud=${URLEncoder.encode(vcloud, "UTF-8")}"
+            val j = httpGetJson(apiUrl) ?: return@amap emptyList()
+            val tokens = j.optJSONObject("tokens") ?: return@amap emptyList()
+            if (tokens.length() == 0) {
+                ClipboardLogger.logAndCopy("Legacy Dead", "Worker trả tokens rỗng: $vcloud")
+                return@amap emptyList()
+            }
+            val fileSize = j.optString("size", "").takeIf { it.isNotBlank() && it != "null" } ?: t.size
+            val keys = tokens.keys().asSequence().toList()
+                .sortedBy { k -> pref.indexOf(k).let { if (it < 0) 99 else it } }
+
+            val out = ArrayList<Triple<LegacyTarget, String, String>>()
+            for (k in keys) {
+                if (k == "gofile") continue
+                val tk = tokens.optJSONObject(k) ?: continue
+                val ts = tk.optString("ts", "")
+                val sig = tk.optString("sig", "")
+                if (ts.isBlank() || sig.isBlank()) continue
+                val goUrl = "$base/go?type=${URLEncoder.encode(k, "UTF-8")}" +
+                    "&vcloud=${URLEncoder.encode(vcloud, "UTF-8")}" +
+                    "&ts=${URLEncoder.encode(ts, "UTF-8")}" +
+                    "&sig=${URLEncoder.encode(sig, "UTF-8")}"
+                var finalUrl = resolveRedirectLocation(goUrl, "$base/") ?: goUrl
+                if (k == "pixel" || finalUrl.contains("pixeldrain.", true)) {
+                    finalUrl = convertPixelDrainDirect(finalUrl)
+                }
+                out.add(Triple(t.copy(size = fileSize), labels[k] ?: k.uppercase(), finalUrl))
+            }
+            out
+        }.flatten()
+
+        var emitted = 0
+        for ((t, srvLabel, finalUrl) in candidates) {
+            val canon = canonicalCdnDedupeKey(finalUrl)
+            if (!emittedUrls.add(finalUrl) || !emittedCanonKeys.add(canon)) continue
+            val parts = listOfNotNull(
+                "HiCine",
+                t.quality.ifBlank { "HD" },
+                srvLabel,
+                t.lang.takeIf { it.isNotBlank() },
+                t.size.takeIf { it.isNotBlank() }
+            )
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = parts.joinToString(" • "),
+                    url = finalUrl,
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = ""
+                    this.quality = qualityValue(t.quality)
+                    this.headers = mapOf("User-Agent" to ua)
+                }
+            )
+            emitted++
+        }
+        return emitted
+    }
+
+    // =========================================================================
+    // loadLinks Entry Point
+    // =========================================================================
 
     override suspend fun loadLinks(
         data: String,
@@ -1088,70 +1685,139 @@ class HiCineProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val dbg = Dbg("loadLinks")
-        try {
-            val parts = data.split("|||")
-            val durl = parts[0]
-            val season = parts.getOrNull(1)?.toIntOrNull() ?: 0
-            val ep = parts.getOrNull(2)?.toIntOrNull() ?: 0
-            val det = getJson(durl)
-            // Phụ đề độc lập với link phát; lỗi API phụ đề không được làm hỏng loadLinks.
-            runCatching {
-                loadSubtitlesForMedia(det, season, ep, subtitleCallback, dbg)
-            }.onFailure { error ->
-                if (error is java.util.concurrent.CancellationException) throw error
-                dbg.err("loadSubtitlesForMedia", error)
-            }
-            val targets = ArrayList<Target>()
-            if (season > 0 && ep > 0) {
-                val txt = det.s("season_$season")
-                val seasonLang = langText(txt.lineSequence().firstOrNull() ?: "")
-                val e = parseSeasonEpisodes(txt).firstOrNull { it.num == ep }
-                e?.variants?.forEach { targets.add(Target(it.url, it.quality, "", seasonLang)) }
-            } else {
-                targets.addAll(parseMovieLinks(det.s("links")))
-            }
-            dbg.log("targets=${targets.size} data=${data.takeLast(40)}")
-            if (targets.isEmpty()) {
-                dbg.copy("không có link nào được tải lên")
-                return false
-            }
-            val sorted = targets.sortedWith(
-                compareBy<Target> { langTier(it.lang) }.thenByDescending { qInt(it.quality) }
-            )
-            var total = 0
-            for (t in sorted) {
-                var got = 0
-                for (attempt in 1..2) {
-                    try {
-                        got = resolve(t, dbg, false, callback)
-                        if (got > 0) break
-                    } catch (e: Throwable) {
-                        if (e is java.util.concurrent.CancellationException) throw e
-                        dbg.err("resolve ${t.quality}", e)
-                    }
-                }
-                if (got == 0) {
-                    try {
-                        got = resolve(t, dbg, true, callback)
-                    } catch (e: Throwable) {
-                        if (e is java.util.concurrent.CancellationException) throw e
-                        dbg.err("resolve-fallback ${t.quality}", e)
-                    }
-                }
-                dbg.log("${t.quality} ${t.lang} -> $got link")
-                total += got
-            }
-            if (total == 0) {
-                dbg.copy("không lấy được link phát")
-                return false
-            }
-            return true
-        } catch (e: Throwable) {
-            if (e is java.util.concurrent.CancellationException) throw e
-            dbg.err("loadLinks", e)
-            dbg.copy("loadLinks lỗi")
+        val startMs = SystemClock.elapsedRealtime()
+        ClipboardLogger.reset()
+        ClipboardLogger.logAndCopy("Start", "HiCine loadLinks: $data (casting=$isCasting)")
+
+        val ref = parseHiCineRef(data) ?: run {
+            ClipboardLogger.logAndCopy("Error", "Dữ liệu không hợp lệ: $data")
             return false
         }
+
+        var helpId = ref.helpId
+        var isTv = ref.kind != "movie"
+        var titleHint = ref.titleHint
+        var yearHint: Int? = null
+        var imdbHint = ref.imdbHint
+        val legacyTargets = ArrayList<LegacyTarget>()
+
+        // Nếu đang là link cũ (api.hicine.sbs hoặc bs/api/... bị cắt chuỗi), nạp metadata & sửa URL
+        if (!ref.isHelpV2 && ref.legacyUrl.isNotBlank()) {
+            val det = httpGetJson(ref.legacyUrl, mapOf("Referer" to "https://www.hicine.sbs/"))
+            if (det != null) {
+                titleHint = cleanTitle(det.optString("title", "")).ifBlank { titleHint }
+                yearHint = extractYear(det.optString("title"), det.optString("date"))
+                isTv = ref.season > 0 || ref.episode > 0 ||
+                    ref.legacyUrl.contains("series", true) || ref.legacyUrl.contains("anime", true)
+
+                if (isTv && ref.season > 0 && ref.episode > 0) {
+                    val sText = det.optString("season_${ref.season}", "")
+                    val sLang = extractLangLabel(sText.lineSequence().firstOrNull())
+                    for (line in sText.split(Regex("""\r?\n"""))) {
+                        val em = Regex("""episode\s*(\d+)\s*[:\-]?\s*(.*)""", RegexOption.IGNORE_CASE).find(line) ?: continue
+                        if (em.groupValues[1].toIntOrNull() != ref.episode) continue
+                        val rest = em.groupValues[2]
+                        for (um in Regex("""https?://[^\s,]+""").findAll(rest)) {
+                            val seg = rest.substring(um.range.first, (um.range.last + 40).coerceAtMost(rest.length))
+                            legacyTargets.add(
+                                LegacyTarget(
+                                    workerUrl = um.value,
+                                    quality = extractQualityLabel(seg).ifBlank { "HD" },
+                                    size = extractSizeLabel(seg),
+                                    lang = sLang
+                                )
+                            )
+                        }
+                    }
+                } else {
+                    for (line in det.optString("links", "").split(Regex("""\r?\n"""))) {
+                        val um = Regex("""https?://[^\s,]+""").find(line) ?: continue
+                        legacyTargets.add(
+                            LegacyTarget(
+                                workerUrl = um.value,
+                                quality = extractQualityLabel(line).ifBlank { "HD" },
+                                size = extractSizeLabel(line),
+                                lang = extractLangLabel(line)
+                            )
+                        )
+                    }
+                }
+            }
+        } else if (helpId.isNotBlank()) {
+            val det = titleCache[helpId]
+                ?: httpGetJson("$HICINE_HELP_ORIGIN/hapi/t?c=${URLEncoder.encode(helpId, "UTF-8")}")
+                    ?.also { titleCache[helpId] = it }
+            if (det != null) {
+                titleHint = cleanTitle(det.optString("title", "").ifBlank { det.optString("full", "") }).ifBlank { titleHint }
+                yearHint = det.optInt("year", 0).takeIf { it > 1900 } ?: extractYear(det.optString("full", ""))
+                imdbHint = det.optString("imdb", "").trim().takeIf { it.startsWith("tt") } ?: imdbHint
+                isTv = det.optString("kind", "movie").equals("series", ignoreCase = true) ||
+                    (ref.season > 0 && ref.episode > 0)
+            }
+        }
+
+        // Nếu chưa có helpId (bookmark/dữ liệu cũ từ api.hicine.sbs), tự tìm ID tương ứng trên hicine.help
+        if (helpId.isBlank() && titleHint.isNotBlank()) {
+            helpId = findBestHelpIdBySearch(titleHint, yearHint, isTv).orEmpty()
+            if (helpId.isNotBlank()) {
+                ClipboardLogger.logAndCopy("Bridge", "Chuyển từ legacy API sang hicine.help ID=$helpId ($titleHint)")
+            }
+        }
+
+        // TMDB Match + Subtitles
+        val tmdbMatch = resolveTmdbAndImdb(titleHint, yearHint, imdbHint, isTv)
+        if (tmdbMatch != null) {
+            ClipboardLogger.logAndCopy(
+                "TMDB",
+                "[${SystemClock.elapsedRealtime() - startMs}ms] TMDB match: '${tmdbMatch.title}' -> ${tmdbMatch.tmdbId} IMDb=${tmdbMatch.imdbId}"
+            )
+        }
+
+        val subCount = fetchSubtitles(
+            match = tmdbMatch,
+            titleHint = titleHint,
+            yearHint = yearHint,
+            isTv = isTv,
+            season = ref.season,
+            episode = ref.episode,
+            subtitleCallback = subtitleCallback
+        )
+        ClipboardLogger.logAndCopy(
+            "Subtitles",
+            "[${SystemClock.elapsedRealtime() - startMs}ms] Đã nạp $subCount phụ đề OpenSubtitles/SubDL (IMDb=${tmdbMatch?.imdbId ?: imdbHint}, TMDB=${tmdbMatch?.tmdbId ?: 0})"
+        )
+
+        val emittedUrls = HashSet<String>()
+        val emittedCanonKeys = HashSet<String>()
+        var emitted = 0
+
+        if (helpId.isNotBlank()) {
+            emitted += resolveViaHelpApi(
+                helpId = helpId,
+                isTv = isTv,
+                season = ref.season,
+                episode = ref.episode,
+                emittedUrls = emittedUrls,
+                emittedCanonKeys = emittedCanonKeys,
+                callback = callback
+            )
+        }
+
+        if (emitted == 0 && legacyTargets.isNotEmpty()) {
+            ClipboardLogger.logAndCopy("Fallback", "Thử legacy worker (${legacyTargets.size} targets)")
+            emitted += resolveLegacyWorkers(
+                targets = legacyTargets,
+                emittedUrls = emittedUrls,
+                emittedCanonKeys = emittedCanonKeys,
+                callback = callback
+            )
+        }
+
+        val elapsed = SystemClock.elapsedRealtime() - startMs
+        ClipboardLogger.logAndCopy(
+            if (emitted > 0) "Done" else "Failed",
+            "[${elapsed}ms] Đã nạp $emitted luồng phát & $subCount phụ đề từ HiCine."
+        )
+        return emitted > 0
     }
 }
