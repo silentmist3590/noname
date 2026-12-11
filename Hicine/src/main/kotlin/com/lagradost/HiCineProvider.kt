@@ -604,7 +604,10 @@ class HiCineProvider : MainAPI() {
             for (i in 0 until helpArr.length()) {
                 val obj = helpArr.optJSONObject(i) ?: continue
                 val sr = toHelpSearchResponse(obj) ?: continue
-                val key = "${sr.name.lowercase()}|${sr.year ?: 0}"
+                val itemYear = obj.optInt("year", 0).takeIf { it > 1900 }
+                    ?: extractYear(obj.optString("full"), obj.optString("title"))
+                    ?: 0
+                val key = "${sr.name.lowercase()}|${sr.type}|$itemYear"
                 if (seen.add(key)) out.add(sr)
             }
         }
@@ -623,7 +626,8 @@ class HiCineProvider : MainAPI() {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val sr = toLegacySbsSearchResponse(obj) ?: continue
-                    val key = "${sr.name.lowercase()}|${sr.year ?: 0}"
+                    val itemYear = extractYear(obj.optString("title"), obj.optString("date")) ?: 0
+                    val key = "${sr.name.lowercase()}|${sr.type}|$itemYear"
                     if (seen.add(key)) out.add(sr)
                 }
             }
@@ -1410,6 +1414,28 @@ class HiCineProvider : MainAPI() {
         return "https://${m.groupValues[1]}/api/file/${m.groupValues[2]}"
     }
 
+    private data class HelpHostTask(
+        val group: HelpGroupSpec,
+        val hostId: String,
+        val hostK: String
+    )
+
+    private data class HelpOptionTask(
+        val group: HelpGroupSpec,
+        val optId: String,
+        val optName: String,
+        val optKind: String,
+        val optK: String,
+        val fileSize: String
+    )
+
+    private data class HelpResolvedStream(
+        val group: HelpGroupSpec,
+        val serverLabel: String,
+        val directUrl: String,
+        val fileSize: String
+    )
+
     private suspend fun resolveViaHelpApi(
         helpId: String,
         isTv: Boolean,
@@ -1456,12 +1482,10 @@ class HiCineProvider : MainAPI() {
         )
 
         // Bước 1: Fetch /hapi/g cho các quality groups song song
-        data class HostTask(val group: HelpGroupSpec, val hostId: String, val hostK: String)
-
         val hostTasks = matchingGroups.amap { grp ->
             val gJson = httpGetJson("$HICINE_HELP_ORIGIN/hapi/g?k=${URLEncoder.encode(grp.k, "UTF-8")}")
-                ?: return@amap emptyList<HostTask>()
-            val items = gJson.optJSONArray("items") ?: return@amap emptyList<HostTask>()
+                ?: return@amap emptyList<HelpHostTask>()
+            val items = gJson.optJSONArray("items") ?: return@amap emptyList<HelpHostTask>()
             var epItem: JSONObject? = null
             if (!isTv || episode <= 0) {
                 epItem = items.optJSONObject(0)
@@ -1474,8 +1498,8 @@ class HiCineProvider : MainAPI() {
                     }
                 }
             }
-            val hosts = epItem?.optJSONArray("hosts") ?: return@amap emptyList<HostTask>()
-            val tasks = ArrayList<HostTask>()
+            val hosts = epItem?.optJSONArray("hosts") ?: return@amap emptyList<HelpHostTask>()
+            val tasks = ArrayList<HelpHostTask>()
             for (j in 0 until hosts.length()) {
                 val h = hosts.optJSONObject(j) ?: continue
                 val hid = h.optString("id", "").lowercase()
@@ -1483,7 +1507,7 @@ class HiCineProvider : MainAPI() {
                 if (hk.isBlank()) continue
                 // Ưu tiên vcloud & gdirect (trực tiếp R2, GoogleUserContent, PixelDrain)
                 if (hid == "vcloud" || hid == "gdirect") {
-                    tasks.add(HostTask(grp, hid, hk))
+                    tasks.add(HelpHostTask(grp, hid, hk))
                 }
             }
             tasks
@@ -1492,21 +1516,12 @@ class HiCineProvider : MainAPI() {
         if (hostTasks.isEmpty()) return 0
 
         // Bước 2: Gọi /hapi/dl song song cho tất cả hosts
-        data class OptionTask(
-            val group: HelpGroupSpec,
-            val optId: String,
-            val optName: String,
-            val optKind: String,
-            val optK: String,
-            val fileSize: String
-        )
-
         val optionTasks = hostTasks.amap { ht ->
             val dlJson = httpGetJson("$HICINE_HELP_ORIGIN/hapi/dl?k=${URLEncoder.encode(ht.hostK, "UTF-8")}")
-                ?: return@amap emptyList<OptionTask>()
+                ?: return@amap emptyList<HelpOptionTask>()
             val dlSize = dlJson.optString("size", "").takeIf { it.isNotBlank() && it != "null" } ?: ht.group.size
-            val opts = dlJson.optJSONArray("options") ?: return@amap emptyList<OptionTask>()
-            val out = ArrayList<OptionTask>()
+            val opts = dlJson.optJSONArray("options") ?: return@amap emptyList<HelpOptionTask>()
+            val out = ArrayList<HelpOptionTask>()
             for (j in 0 until opts.length()) {
                 val o = opts.optJSONObject(j) ?: continue
                 val oid = o.optString("id", "").lowercase()
@@ -1515,7 +1530,7 @@ class HiCineProvider : MainAPI() {
                 if (ok.isBlank()) continue
                 if (kind == "direct" || oid == "pixel" || oid == "fsl" || oid == "fsl2" || oid == "ten" || oid == "server1" || oid == "gdirect") {
                     val oname = o.optString("name", oid.uppercase()).ifBlank { oid.uppercase() }
-                    out.add(OptionTask(ht.group, oid, oname, kind, ok, dlSize))
+                    out.add(HelpOptionTask(ht.group, oid, oname, kind, ok, dlSize))
                 }
             }
             out
@@ -1524,13 +1539,6 @@ class HiCineProvider : MainAPI() {
         if (optionTasks.isEmpty()) return 0
 
         // Bước 3: Resolve /hapi/go?k=... (no-redirect 302 Location) + HEAD verify song song
-        data class ResolvedStream(
-            val group: HelpGroupSpec,
-            val serverLabel: String,
-            val directUrl: String,
-            val fileSize: String
-        )
-
         val resolvedList = optionTasks.amap { ot ->
             val goUrl = "$HICINE_HELP_ORIGIN/hapi/go?k=${URLEncoder.encode(ot.optK, "UTF-8")}"
             val rawLoc = resolveRedirectLocation(goUrl, "$HICINE_HELP_ORIGIN/") ?: return@amap null
@@ -1553,7 +1561,7 @@ class HiCineProvider : MainAPI() {
                 "pixel" -> "PixelDrain"
                 else -> ot.optName
             }
-            ResolvedStream(ot.group, srvName, finalUrl, ot.fileSize)
+            HelpResolvedStream(ot.group, srvName, finalUrl, ot.fileSize)
         }.filterNotNull()
 
         var emitted = 0
