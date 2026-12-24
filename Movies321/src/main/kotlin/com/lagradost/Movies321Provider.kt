@@ -883,6 +883,8 @@ class Movies321Provider : MainAPI() {
 
     private val playerHosts = listOf(
         "https://321movies.xyz"
+        "https://321movies.pro"
+        "https://321movies.co.uk"
     )
     private val img = "https://image.tmdb.org/t/p/"
     private val tmdbToken =
@@ -900,11 +902,16 @@ class Movies321Provider : MainAPI() {
     private val maxStreams = 20
 
     override val mainPage = mainPageOf(
-        "/trending/movie/week" to "Phim lẻ thịnh hành",
-        "/trending/tv/week" to "Phim bộ thịnh hành",
+        "/trending/movie/day" to "Phim lẻ thịnh hành hôm nay",
+        "/trending/movie/week" to "Phim lẻ thịnh hành tuần",
         "/movie/popular" to "Phim lẻ phổ biến",
-        "/tv/popular" to "Phim bộ phổ biến",
+        "/movie/now_playing" to "Phim lẻ đang chiếu",
+        "/movie/upcoming" to "Phim lẻ sắp chiếu",
         "/movie/top_rated" to "Phim lẻ đánh giá cao",
+        "/trending/tv/day" to "Phim bộ thịnh hành hôm nay",
+        "/trending/tv/week" to "Phim bộ thịnh hành tuần",
+        "/tv/popular" to "Phim bộ phổ biến",
+        "/tv/on_the_air" to "Phim bộ đang phát sóng",
         "/tv/top_rated" to "Phim bộ đánh giá cao"
     )
 
