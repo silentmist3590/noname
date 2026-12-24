@@ -1174,7 +1174,7 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
                         )
                         if (cookie.isNotBlank()) hs["Cookie"] = cookie
                         val checked = chain(probeClient, mediaUrl, hs)
-                        log.append("  [player-webview] ${checked.state} (${checked.note.take(100)})\\n")
+                        log.append("  [player-webview] ${checked.state} (${checked.note.take(100)})\n")
                         if (checked.state == "ok") {
                             val mediaType = checked.linkType ?: ExtractorLinkType.VIDEO
                             ok.add(Cand(mediaUrl, "321Movies Player", "Player (WebView)", mediaType.name, 0)
@@ -1246,7 +1246,7 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
                                 )
                                 if (cookie.isNotBlank()) hs["Cookie"] = cookie
                                 val checked = chain(probeClient, m3u8, hs)
-                                log.append("  [webview-free] $label -> ${checked.state} (${checked.note.take(80)})\\n")
+                                log.append("  [webview-free] $label -> ${checked.state} (${checked.note.take(80)})\n")
                                 if (checked.state == "ok") {
                                     ok.add(Cand(m3u8, label, "$label (WebView)", "hls", 5)
                                         to checked.copy(url = m3u8, headers = hs))
