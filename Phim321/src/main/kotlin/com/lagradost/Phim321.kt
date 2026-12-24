@@ -1220,6 +1220,69 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
         }
     }
 
+    private suspend fun fetchSubtitlesFromOpenSubtitlesV1(ref: Ref, callback: (SubtitleFile) -> Unit) {
+        val key = subtitleSetting(KEY_OPENSUB)
+        if (key.isBlank()) return
+        val query = buildString {
+            append("tmdb_id=").append(ref.id)
+            append("&languages=vi,en")
+            if (ref.tv && ref.season != null && ref.episode != null) {
+                append("&season_number=").append(ref.season)
+                append("&episode_number=").append(ref.episode)
+            }
+        }
+        val headers = mapOf(
+            "Api-Key" to key,
+            "User-Agent" to "Phim321 CloudStream Extension v11",
+            "Accept" to "application/json"
+        )
+        val search = runCatching {
+            app.get("https://api.opensubtitles.com/api/v1/subtitles?$query",
+                headers = headers, timeout = 10L)
+        }.getOrNull() ?: return
+        if (search.code !in 200..299) return
+        val data = runCatching { JSONObject(search.text).optJSONArray("data") }.getOrNull() ?: return
+        val rows = (0 until data.length()).mapNotNull { data.optJSONObject(it) }
+        val vietnamese = rows.filter {
+            val language = it.optJSONObject("attributes")?.optString("language", "").orEmpty()
+            isVietnameseSubtitle(language)
+        }
+        val english = rows.filter {
+            val language = it.optJSONObject("attributes")?.optString("language", "").orEmpty()
+            isEnglishSubtitle(language)
+        }
+        val candidates = if (vietnamese.isNotEmpty()) vietnamese.take(2) else english.take(2)
+
+        for (item in candidates) {
+            val attributes = item.optJSONObject("attributes") ?: continue
+            val language = attributes.optString("language", "")
+            val files = attributes.optJSONArray("files") ?: continue
+            val file = (0 until files.length()).mapNotNull { files.optJSONObject(it) }
+                .firstOrNull {
+                    it.optString("file_name", "").endsWith(".srt", true) ||
+                        it.optString("file_name", "").endsWith(".vtt", true)
+                } ?: files.optJSONObject(0) ?: continue
+            val fileId = file.optLong("file_id", 0L)
+            if (fileId <= 0L) continue
+
+            val download = runCatching {
+                app.post(
+                    "https://api.opensubtitles.com/api/v1/download",
+                    data = mapOf("file_id" to fileId.toString(), "sub_format" to "srt"),
+                    headers = headers,
+                    timeout = 10L
+                )
+            }.getOrNull() ?: continue
+            if (download.code !in 200..299) continue
+            val directUrl = runCatching { JSONObject(download.text).optString("link", "") }
+                .getOrDefault("")
+            if (!directUrl.startsWith("http")) continue
+            val label = if (isVietnameseSubtitle(language)) "Tiếng Việt • OpenSubtitles API"
+                else "English • OpenSubtitles API"
+            callback(SubtitleFile(label, directUrl))
+        }
+    }
+
     private suspend fun fetchSubtitlesFromSubDL(ref: Ref, callback: (SubtitleFile) -> Unit) {
         val key = subtitleSetting(KEY_SUBDL)
         if (key.isBlank()) return
