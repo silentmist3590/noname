@@ -1,10 +1,16 @@
 package com.lagradost
 
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.util.Base64
 import android.webkit.CookieManager
+import android.text.InputType
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
@@ -26,11 +32,74 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 private const val DEBUG = true
+private const val PHIM321_PREFS = "Phim321SubtitleSettings"
+private const val KEY_OPENSUB = "opensubtitles_api_key"
+private const val KEY_TMDB = "tmdb_read_access_token"
+private const val KEY_SUBDL = "subdl_api_key"
+private const val KEY_WYZIE = "wyzie_api_key"
 
 @CloudstreamPlugin
 class Phim321Plugin : Plugin() {
     override fun load(context: Context) {
-        registerMainAPI(Phim321Provider())
+        val appContext = context.applicationContext
+        openSettings = { settingsContext -> showSubtitleSettings(settingsContext) }
+        registerMainAPI(Phim321Provider(appContext))
+    }
+
+    private fun showSubtitleSettings(context: Context) {
+        val prefs = context.getSharedPreferences(PHIM321_PREFS, Context.MODE_PRIVATE)
+        val density = context.resources.displayMetrics.density
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * density).toInt(), (8 * density).toInt(),
+                (16 * density).toInt(), (8 * density).toInt())
+        }
+
+        fun addKeyField(label: String, key: String): EditText {
+            root.addView(TextView(context).apply {
+                text = label
+                textSize = 14f
+                setPadding(0, (10 * density).toInt(), 0, (3 * density).toInt())
+            })
+            val field = EditText(context).apply {
+                hint = "Dán API key tại đây"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setSingleLine(true)
+                setText(prefs.getString(key, "").orEmpty())
+            }
+            root.addView(field, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            return field
+        }
+
+        root.addView(TextView(context).apply {
+            text = "Key được lưu cục bộ trên thiết bị, không ghi vào mã nguồn."
+            textSize = 12f
+        })
+        val openSub = addKeyField("OpenSubtitles API key", KEY_OPENSUB)
+        val subDl = addKeyField("SubDL API key", KEY_SUBDL)
+        val wyzie = addKeyField("Wyzie Subs API key", KEY_WYZIE)
+        val tmdb = addKeyField("TMDB Read Access Token", KEY_TMDB)
+        val scroll = ScrollView(context).apply { addView(root) }
+
+        AlertDialog.Builder(context)
+            .setTitle("Phụ đề — cấu hình API")
+            .setView(scroll)
+            .setPositiveButton("Lưu") { _, _ ->
+                prefs.edit()
+                    .putString(KEY_OPENSUB, openSub.text.toString().trim())
+                    .putString(KEY_SUBDL, subDl.text.toString().trim())
+                    .putString(KEY_WYZIE, wyzie.text.toString().trim())
+                    .putString(KEY_TMDB, tmdb.text.toString().trim())
+                    .apply()
+            }
+            .setNeutralButton("Xóa key") { _, _ ->
+                prefs.edit().remove(KEY_OPENSUB).remove(KEY_SUBDL).remove(KEY_WYZIE).remove(KEY_TMDB).apply()
+            }
+            .setNegativeButton("Đóng", null)
+            .show()
     }
 }
 
@@ -43,7 +112,7 @@ class Phim321Plugin : Plugin() {
  * Phase 4a : free streaming APIs qua HTTP probe
  * Phase 4b : free streaming APIs qua WebView intercept (nếu 4a fail)
  */
-class Phim321Provider : MainAPI() {
+class Phim321Provider(private val pluginContext: Context) : MainAPI() {
     override var mainUrl = "https://321movies.pro"
     override var name = "321Phim"
     override val hasMainPage = true
@@ -52,7 +121,6 @@ class Phim321Provider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     private val img = "https://image.tmdb.org/t/p/"
-    private val tmdbToken = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJiYmYxODFkOTRiMzk2MTg1ZDBhYmQ5NzA5M2ZkNDhlMCIsIm5iZiI6MTY5MjUzNzk2MS45MTgwMDAyLCJzdWIiOiI2NGUyMTQ2OTM3MTA5NzAxMWM1NDk3YjgiLCJzY29wZXMiOlsiYXBpX3JlYWQiXSwidmVyc2lvbiI6MX0.t4GsujVl9LceOrnPmx-WDdncTSAx60QBLAoaiuTCvXI"
     private val playerKey = "j7wYkYhVgQn5x2L6k2M8hVQfD4zN3bP1aR7uT0cXyE6dZX4sWAd87JKMN8HHGG654GVCFRLMNBOPUY7LK"
     private val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     private val preferred = listOf(
@@ -60,7 +128,6 @@ class Phim321Provider : MainAPI() {
         "frame", "bcine", "cinesrc", "vidgod", "vidlink", "vidsrc", "2embed", "vidcloud", "upcloud"
     )
     private val maxStreams = 20
-    private val subDLAPIKey = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
 
     private val altPlayerProviders = listOf(
         "vixsrc", "vidlink", "vidsrc", "2embed", "superembed",
@@ -68,22 +135,43 @@ class Phim321Provider : MainAPI() {
     )
 
     override val mainPage = mainPageOf(
-        "/trending/movie/day" to "Phim Lẻ Thịnh Hành Hôm Nay",
-        "/movie/popular" to "Phim Lẻ Phổ Biến Nhất",
-        "/tv/popular" to "Phim Bộ Phổ Biến",
-        "/trending/tv/week" to "Phim Bộ Thịnh Hành Tuần",
-        "/movie/top_rated" to "Phim Lẻ Đánh Giá Cao",
-        "/tv/airing_today" to "Phim Bộ Đang Chiếu",
-        "/movie/upcoming" to "Phim Chiếu Rạp Sắp Tới"
+        "/trending/movie/day" to "Top 10 hôm nay",
+        "/trending/movie/week" to "Phim thịnh hành tuần này",
+        "/movie/popular" to "Phim phổ biến",
+        "/movie/now_playing" to "Phim đang chiếu",
+        "/movie/upcoming" to "Phim sắp chiếu",
+        "/movie/top_rated" to "Phim đánh giá cao",
+        "/tv/popular" to "TV Series phổ biến",
+        "/discover/movie?with_genres=35" to "Phim hài",
+        "/discover/movie?with_genres=28" to "Phim hành động",
+        "/discover/movie?with_genres=10752" to "Phim chiến tranh",
+        "/discover/movie?with_genres=36" to "Lịch sử / cổ trang"
     )
+
+    private val diagnosticStages = StringBuilder()
+
+    private fun recordStage(stage: String, detail: String) {
+        synchronized(diagnosticStages) {
+            if (diagnosticStages.length > 10000) {
+                diagnosticStages.delete(0, diagnosticStages.length - 7000)
+            }
+            diagnosticStages.append("[").append(stage).append("] ")
+                .append(detail).append('\n')
+        }
+    }
+
+    private fun diagnosticSnapshot(): String =
+        synchronized(diagnosticStages) { diagnosticStages.toString() }
 
     // ─────── TMDB ───────
     private val tmdbHosts = listOf("https://api.tmdb.org/3", "https://api.themoviedb.org/3")
     private var tmdbPrefer = 0
 
     private suspend fun tmdbGet(path: String, langCode: String = "vi-VN"): JSONObject? {
+        val token = subtitleSetting(KEY_TMDB)
+        if (token.isBlank()) return null
         val sep = if (path.contains("?")) "&" else "?"
-        val headers = mapOf("Authorization" to "Bearer $tmdbToken", "Accept" to "application/json")
+        val headers = mapOf("Authorization" to "Bearer $token", "Accept" to "application/json")
         for (round in 0 until 2) {
             for (k in tmdbHosts.indices) {
                 val hi = (tmdbPrefer + k) % tmdbHosts.size
@@ -143,15 +231,19 @@ class Phim321Provider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val path = request.data
-        var res = tmdbGet("$path?page=$page", "vi-VN")
+        val separator = if (path.contains("?")) "&" else "?"
+        val pagePath = "$path${separator}page=$page"
+        var res = tmdbGet(pagePath, "vi-VN")
         if (res == null || (res.optJSONArray("results")?.length() ?: 0) == 0) {
-            res = tmdbGet("$path?page=$page", "en-US")
+            res = tmdbGet(pagePath, "en-US")
         }
         val forcedTv = path.startsWith("/tv") || path.contains("/tv/")
         val items = parseList(res?.optJSONArray("results"), forcedTv)
-        if (items.isEmpty() && DEBUG) copyLog("321Phim getMainPage $path page=$page")
         val total = res?.optInt("total_pages", 1) ?: 1
-        return newHomePageResponse(request.name, items, hasNext = page < total && page < 20)
+        val hasNext = page < total && page < 20
+        recordStage("HOME", "section=${request.name}; path=$path; page=$page; items=${items.size}; hasNext=$hasNext")
+        copyLog(diagnosticSnapshot(), showToast = false)
+        return newHomePageResponse(request.name, items, hasNext = hasNext)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -182,6 +274,8 @@ class Phim321Provider : MainAPI() {
         var d = tmdbGet(path, "vi-VN")
         if (d == null || d.optLong("id", 0L) == 0L) d = tmdbGet(path, "en-US") ?: return null
         if (d.optLong("id", 0L) == 0L) return null
+        recordStage("DETAIL", "type=${if (ref.tv) "tv" else "movie"}; id=${ref.id}; tmdbLoaded=true")
+        copyLog(diagnosticSnapshot(), showToast = false)
         val title = d.str("title") ?: d.str("name") ?: d.str("original_title") ?: return null
         val kind = if (ref.tv) "tv" else "movie"
         val pageUrl = "$mainUrl/$kind/${d.optLong("id")}"
@@ -274,6 +368,10 @@ class Phim321Provider : MainAPI() {
         }.getOrDefault("")
     }
 
+    private fun subtitleSetting(key: String): String =
+        pluginContext.getSharedPreferences(PHIM321_PREFS, Context.MODE_PRIVATE)
+            .getString(key, "").orEmpty().trim()
+
     private fun siteHeaders(extra: Map<String, String> = emptyMap()): Map<String, String> =
         mapOf("User-Agent" to ua, "Referer" to "$mainUrl/", "Origin" to mainUrl) + extra
 
@@ -299,7 +397,8 @@ class Phim321Provider : MainAPI() {
         val m3u8: Boolean,
         val headers: Map<String, String>? = null,
         val note: String = "",
-        val url: String? = null
+        val url: String? = null,
+        val linkType: ExtractorLinkType? = null
     )
 
     private fun blockingGet(
@@ -313,6 +412,91 @@ class Phim321Provider : MainAPI() {
             client.newCall(rb.build()).execute().use { r -> r.code to (r.body?.string() ?: "") }
         }.getOrElse { 0 to (it.message ?: "") }
     }
+
+    /**
+     * Read the player bootstrap endpoints used by the current 321Movies Next.js player.
+     * The older vixsrc-playlist endpoint is retained below as a legacy fallback.
+     */
+    private suspend fun currentPlayerCandidates(ref: Ref, log: StringBuilder): List<Cand> {
+        val query = buildString {
+            append("type=").append(if (ref.tv) "tv" else "movie")
+            append("&id=").append(ref.id)
+            if (ref.tv) {
+                append("&season=").append(ref.season ?: 1)
+                append("&episode=").append(ref.episode ?: 1)
+            }
+        }
+        val headers = siteHeaders(mapOf("Accept" to "application/json"))
+        val out = mutableListOf<Cand>()
+
+        val piracyUrl = "$mainUrl/api/player/piracy-cloud?$query"
+        val piracyResponse = runCatching {
+            app.get(piracyUrl, headers = headers, timeout = 8L)
+        }.getOrNull()
+        if (piracyResponse == null) {
+            log.append("[current-api] piracy-cloud request failed\n")
+        } else {
+            val body = runCatching { piracyResponse.text }.getOrDefault("")
+            log.append("[current-api] piracy-cloud HTTP ${piracyResponse.code}; chars=${body.length}\n")
+            val json = runCatching { JSONObject(body) }.getOrNull()
+            val url = json?.optString("url", "").orEmpty()
+            if (json?.optBoolean("found", false) == true && url.startsWith("http")) {
+                out.add(Cand(url, "Piracy Cloud", "Piracy Cloud", "auto", 0))
+            }
+        }
+
+        val embedUrl = "$mainUrl/api/player/custom-embed?$query"
+        val embedResponse = runCatching {
+            app.get(embedUrl, headers = headers, timeout = 8L)
+        }.getOrNull()
+        if (embedResponse == null) {
+            log.append("[current-api] custom-embed request failed\n")
+        } else {
+            val body = runCatching { embedResponse.text }.getOrDefault("")
+            log.append("[current-api] custom-embed HTTP ${embedResponse.code}; chars=${body.length}\n")
+            val embeds = runCatching { JSONObject(body).optJSONArray("embeds") }.getOrNull()
+            if (embeds != null) {
+                for (i in 0 until embeds.length()) {
+                    val item = embeds.opt(i)
+                    val source: String
+                    val label: String
+                    val declared: String
+                    if (item is JSONObject) {
+                        source = listOf("url", "src", "source", "embed", "link", "file")
+                            .firstNotNullOfOrNull { key ->
+                                item.optString(key, "").takeIf {
+                                    it.startsWith("http") || it.startsWith("/") || it.startsWith("//")
+                                }
+                            }.orEmpty()
+                        label = listOf("name", "title", "provider", "server", "label")
+                            .firstNotNullOfOrNull { key ->
+                                item.optString(key, "").takeIf { it.isNotBlank() }
+                            } ?: "Custom Embed ${i + 1}"
+                        declared = item.optString("type", item.optString("mode", ""))
+                    } else {
+                        source = item?.toString().orEmpty()
+                        label = "Custom Embed ${i + 1}"
+                        declared = ""
+                    }
+                    if (source.isBlank()) continue
+                    val absolute = when {
+                        source.startsWith("//") -> "https:$source"
+                        source.startsWith("/") -> "$mainUrl$source"
+                        else -> source
+                    }
+                    if (absolute.startsWith("http")) {
+                        out.add(Cand(absolute, label, label, declared, 10 + i))
+                    }
+                }
+            }
+            log.append("[current-api] custom embeds parsed=${out.size}\n")
+        }
+        return out.distinctBy { it.url }
+    }
+
+    private fun playerPageUrl(ref: Ref): String =
+        if (ref.tv) "$mainUrl/tv/${ref.id}/${ref.season ?: 1}/${ref.episode ?: 1}/player"
+        else "$mainUrl/movie/${ref.id}/player"
 
     private fun playerPlaylist(ref: Ref, log: StringBuilder): JSONObject? {
         var q = "type=${if (ref.tv) "tv" else "movie"}&id=${ref.id}"
@@ -376,36 +560,75 @@ class Phim321Provider : MainAPI() {
     private fun getBytes(
         client: OkHttpClient, url: String, headers: Map<String, String>,
         range: String?, limit: Long
-    ): Pair<Int, String> {
+    ): Triple<Int, String, String> {
         return try {
             val rb = Request.Builder().url(url)
             headers.forEach { (k, v) -> rb.header(k, v) }
             rb.header("Accept", headers["Accept"] ?: "*/*")
             if (range != null) rb.header("Range", range)
-            client.newCall(rb.build()).execute().use { r ->
-                val body = runCatching { r.peekBody(limit).string() }.getOrDefault("")
-                if (r.code == 200 || r.code == 206) r.code to body
-                else r.code to body.take(300).replace('\n', ' ')
+            client.newCall(rb.build()).execute().use { response ->
+                val bytes = runCatching { response.peekBody(limit).bytes() }.getOrDefault(ByteArray(0))
+                val body = String(bytes, Charsets.ISO_8859_1)
+                val mime = response.header("Content-Type").orEmpty()
+                if (response.code == 200 || response.code == 206) Triple(response.code, body, mime)
+                else Triple(response.code, body.take(300).replace('\n', ' '), mime)
             }
-        } catch (e: UnknownHostException) { -1 to "dns" }
-        catch (e: Exception) { 0 to (e.message ?: e.javaClass.simpleName) }
+        } catch (e: UnknownHostException) {
+            Triple(-1, "dns", "")
+        } catch (e: Exception) {
+            Triple(0, e.message ?: e.javaClass.simpleName, "")
+        }
+    }
+
+    private fun sniffLinkType(url: String, body: String, contentType: String): ExtractorLinkType? {
+        val clean = body.replace("\uFEFF", "").trimStart()
+        val mime = contentType.lowercase()
+        when {
+            clean.startsWith("#EXTM3U") -> return ExtractorLinkType.M3U8
+            Regex("""(?is)^\s*(?:<\?xml[^>]*>\s*)?<MPD\b""").containsMatchIn(clean) ->
+                return ExtractorLinkType.DASH
+            body.length >= 8 && body.substring(4, 8) == "ftyp" -> return ExtractorLinkType.VIDEO
+            body.length > 376 && body[0] == 'G' && body[188] == 'G' && body[376] == 'G' ->
+                return ExtractorLinkType.VIDEO
+        }
+        when {
+            "mpegurl" in mime || "vnd.apple.mpegurl" in mime -> return ExtractorLinkType.M3U8
+            "dash+xml" in mime -> return ExtractorLinkType.DASH
+            "video/mp4" in mime || "video/mp2t" in mime -> return ExtractorLinkType.VIDEO
+            "text/html" in mime -> return null
+        }
+        val path = runCatching { URI(url).path.orEmpty() }.getOrDefault(url).lowercase()
+        return when {
+            path.endsWith(".m3u8") -> ExtractorLinkType.M3U8
+            path.endsWith(".mpd") -> ExtractorLinkType.DASH
+            path.endsWith(".mp4") || path.endsWith(".m4v") || path.endsWith(".ts") -> ExtractorLinkType.VIDEO
+            else -> null
+        }
     }
 
     private fun chain(client: OkHttpClient, url: String, headers: Map<String, String>): Verdict {
-        val (c1, b1) = getBytes(client, url, headers, null, 400_000)
-        if (c1 == -1) return Verdict("dead", false, note = "DNS")
-        if (c1 != 200 && c1 != 206) {
-            val st = if (c1 == 401 || c1 == 403 || c1 == 429 || c1 == 0) "unknown" else "dead"
-            return Verdict(st, false, note = "HTTP $c1 ${b1.take(200)}")
+        // Small ranged read; don't download a large part of the stream just to inspect it.
+        val (code, body, mime) = getBytes(client, url, headers, "bytes=0-8191", 8192)
+        if (code == -1) return Verdict("dead", false, note = "DNS")
+        if (code != 200 && code != 206) {
+            val state = if (code == 401 || code == 403 || code == 429 || code == 0) "unknown" else "dead"
+            return Verdict(state, false, note = "HTTP $code ${body.take(160)}")
         }
-        val head = b1.replace("\uFEFF", "").trimStart()
-        if (!head.startsWith("#EXTM3U")) {
-            if (Regex("^<(!doctype|html|\\?xml)", RegexOption.IGNORE_CASE).containsMatchIn(head)) {
-                return Verdict("unknown", false, note = "HTTP $c1 HTML: ${b1.take(200)}")
+        val head = body.replace("\uFEFF", "").trimStart()
+        val type = sniffLinkType(url, body, mime)
+        if (type == null) {
+            if (Regex("^<(!doctype|html)", RegexOption.IGNORE_CASE).containsMatchIn(head)) {
+                return Verdict("unknown", false, note = "HTTP $code HTML response: ${head.take(160)}")
             }
-            return Verdict("unknown", false, note = "invalid playlist: ${b1.take(100)}")
+            return Verdict("unknown", false, note = "unrecognized payload; mime=$mime; head=${head.take(100)}")
         }
-        return Verdict("ok", true, headers = headers, note = "playlist OK")
+        return Verdict(
+            "ok",
+            type == ExtractorLinkType.M3U8,
+            headers = headers,
+            note = "media confirmed: $type; mime=$mime",
+            linkType = type
+        )
     }
 
     private fun embeddedHeaders(url: String): Map<String, String>? = runCatching {
@@ -459,10 +682,10 @@ class Phim321Provider : MainAPI() {
         if (cands.isEmpty()) return emptyList()
         val client = app.baseClient.newBuilder()
             .callTimeout(8, TimeUnit.SECONDS).followRedirects(true).build()
-        val pool = Executors.newFixedThreadPool(minOf(cands.size, 8))
+        val pool = Executors.newFixedThreadPool(minOf(cands.size, 3))
         return try {
             val fs = cands.map { c -> pool.submit(Callable { probeOne(client, c.url, setA) }) }
-            fs.map { f -> runCatching { f.get(70, TimeUnit.SECONDS) }
+            fs.map { f -> runCatching { f.get(20, TimeUnit.SECONDS) }
                 .getOrDefault(Verdict("unknown", false, note = "quá thời gian")) }
         } finally { pool.shutdownNow() }
     }
@@ -490,7 +713,7 @@ class Phim321Provider : MainAPI() {
             val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
             if (!cookie.isNullOrBlank()) {
                 webviewCookieCache[host] = cookie
-                log.append("  [webview] Cookie OK: ${cookie.take(80)}...\n")
+                log.append("  [webview] Cookie acquired for $host (value redacted)\n")
                 cookie
             } else {
                 log.append("  [webview] Cookie rỗng (CDN không dùng cookie)\n")
@@ -502,50 +725,73 @@ class Phim321Provider : MainAPI() {
         }
     }
 
-    private suspend fun interceptM3u8FromPlayer(pageUrl: String, log: StringBuilder): String? {
-        log.append("  [webview] Intercept $pageUrl\n")
+    private suspend fun interceptMediaFromPlayer(pageUrl: String, log: StringBuilder): String? {
+        log.append("  [webview] Intercept player page: $pageUrl\n")
         return try {
             val resolver = WebViewResolver(
-                interceptUrl = Regex("""(?i)\.m3u8(\?|$)|/playlist\.m3u8"""),
+                interceptUrl = Regex("""(?i)\.(?:m3u8|mpd|mp4|m4v|ts)(?:[?#]|$)|/playlist\.m3u8"""),
                 additionalUrls = emptyList(),
-                userAgent = null, useOkhttp = false,
+                userAgent = null,
+                useOkhttp = false,
                 script = """
                     (function() {
-                        var clicked = {};
-                        function tryClick() {
-                            var sels = ['.play-btn','.btn-play','button.play','[data-action=play]',
-                                '#play','#btn-play','.server-item','.server-btn','.watch-btn',
-                                'button[aria-label*=play i]','.vjs-big-play-button','.jw-icon-playback',
-                                'a[href*=watch]','a[href*=play]','[class*=Player]','[class*=Server]'];
-                            for (var i=0;i<sels.length;i++) {
-                                var list = document.querySelectorAll(sels[i]);
-                                for (var j=0;j<list.length;j++) {
-                                    var el = list[j];
-                                    var key = sels[i] + ':' + j;
-                                    if (clicked[key]) continue;
-                                    clicked[key] = 1;
-                                    try { el.click(); } catch(e) {}
+                        var text = (document.body && document.body.innerText || '').toLowerCase();
+                        if (text.indexOf('please read this disclaimer') >= 0 ||
+                            text.indexOf('before you watch') >= 0) return 'CONSENT_REQUIRED';
+                        var selectors = [
+                            '.vjs-big-play-button',
+                            '.jw-icon-playback',
+                            'button[aria-label="Play"]',
+                            'button[title="Play"]',
+                            '[data-media-button="play"]',
+                            'button.play-btn',
+                            '.play-btn'
+                        ];
+                        var tries = 0;
+                        var timer = setInterval(function() {
+                            var pageText = (document.body && document.body.innerText || '').toLowerCase();
+                            if (pageText.indexOf('please read this disclaimer') >= 0 ||
+                                pageText.indexOf('before you watch') >= 0) {
+                                clearInterval(timer);
+                                return;
+                            }
+                            for (var i = 0; i < selectors.length; i++) {
+                                var nodes = document.querySelectorAll(selectors[i]);
+                                for (var j = 0; j < nodes.length; j++) {
+                                    var el = nodes[j];
+                                    if (el && el.offsetParent !== null && !el.disabled) {
+                                        try { el.click(); } catch (e) {}
+                                        clearInterval(timer);
+                                        return;
+                                    }
                                 }
                             }
-                        }
-                        setInterval(tryClick, 1500);
+                            tries++;
+                            if (tries >= 10) clearInterval(timer);
+                        }, 1200);
+                        return 'PLAYER_PAGE_READY';
                     })();
                 """.trimIndent(),
-                scriptCallback = null, timeout = 20_000L
+                scriptCallback = { state ->
+                    if (state.contains("CONSENT_REQUIRED")) {
+                        log.append("  [webview] Website notice requires human acknowledgement; no notice buttons were auto-accepted.\n")
+                    }
+                },
+                timeout = 18_000L
             )
-            val (req, _) = resolver.resolveUsingWebView(
+            val (request, _) = resolver.resolveUsingWebView(
                 Request.Builder().url(pageUrl).header("User-Agent", ua).build()
             )
-            val m3u8 = req?.url?.toString()
-            if (m3u8 != null && m3u8.contains(".m3u8", true)) {
-                log.append("  [webview] OK m3u8: ${m3u8.take(150)}\n")
-                m3u8
+            val mediaUrl = request?.url?.toString()
+            if (!mediaUrl.isNullOrBlank()) {
+                log.append("  [webview] Intercepted media request: ${mediaUrl.take(180)}\n")
+                mediaUrl
             } else {
-                log.append("  [webview] Không bắt được (20s)\n")
+                log.append("  [webview] No media request captured (18s).\n")
                 null
             }
         } catch (e: Throwable) {
-            log.append("  [webview] Lỗi: ${e.message?.take(100)}\n")
+            log.append("  [webview] Resolver error: ${e.javaClass.simpleName}: ${e.message?.take(120)}\n")
             null
         }
     }
@@ -641,6 +887,8 @@ class Phim321Provider : MainAPI() {
             val meta = tmdbGet(metaPath, "vi-VN")
             val imdbId = meta?.optJSONObject("external_ids")?.str("imdb_id")
 
+            recordStage("LINKS", "start type=${if (ref.tv) "tv" else "movie"} id=${ref.id} season=${ref.season} episode=${ref.episode}")
+            val currentCands = currentPlayerCandidates(ref, log)
             val payload = playerPlaylist(ref, log)
             val tracks = payload?.optJSONArray("tracks")
             if (tracks != null) {
@@ -651,11 +899,30 @@ class Phim321Provider : MainAPI() {
                     if (file.startsWith("http")) subtitleCallback(SubtitleFile(label, file))
                 }
             }
-            runCatching { fetchSubtitlesFromOpenSubtitles(ref.id, subtitleCallback) }
-            runCatching { fetchSubtitlesFromSubDL(ref.id, subtitleCallback) }
+            val extraSubtitles = mutableListOf<SubtitleFile>()
+            runCatching { fetchSubtitlesFromOpenSubtitles(ref.id) { extraSubtitles.add(it) } }
+            if (extraSubtitles.count { isVietnameseSubtitle(it.lang) } < 2) {
+                runCatching { fetchSubtitlesFromOpenSubtitlesV1(ref) { extraSubtitles.add(it) } }
+            }
+            if (extraSubtitles.count { isVietnameseSubtitle(it.lang) } < 2) {
+                runCatching { fetchSubtitlesFromSubDL(ref) { extraSubtitles.add(it) } }
+            }
+            if (extraSubtitles.count { isVietnameseSubtitle(it.lang) } < 2) {
+                runCatching { fetchSubtitlesFromWyzie(ref) { extraSubtitles.add(it) } }
+            }
+            val vietnamese = extraSubtitles.filter { isVietnameseSubtitle(it.lang) }
+                .distinctBy { it.url }.take(2)
+            val english = extraSubtitles.filter { isEnglishSubtitle(it.lang) }
+                .distinctBy { it.url }.take(2)
+            val selected = if (vietnamese.isNotEmpty()) vietnamese else english
+            selected.forEach(subtitleCallback)
+            recordStage("SUBTITLES", "server=${tracks?.length() ?: 0}; external=${selected.size}")
 
             val seen = HashSet<String>()
             val cands = mutableListOf<Cand>()
+            for (candidate in currentCands) {
+                if (seen.add(candidate.url)) cands.add(candidate)
+            }
             val groups = payload?.optJSONArray("playlist") ?: JSONArray()
             for (gi in 0 until groups.length()) {
                 val srcs = groups.optJSONObject(gi)?.optJSONArray("sources") ?: continue
@@ -677,6 +944,23 @@ class Phim321Provider : MainAPI() {
                 if (seen.add(c.url)) cands.add(c)
             }
             log.append("nguồn sau phase 1.5: ${cands.size}\n")
+
+            // Run the real /player route even if both JSON APIs return an empty list.
+            var playerPageTried = false
+            if (cands.isEmpty()) {
+                playerPageTried = true
+                val playerUrl = playerPageUrl(ref)
+                log.append("\n-- Direct player-page fallback: $playerUrl --\n")
+                val mediaUrl = interceptMediaFromPlayer(playerUrl, log)
+                if (mediaUrl != null && seen.add(mediaUrl)) {
+                    val declared = when {
+                        mediaUrl.contains(".mpd", true) -> "dash"
+                        mediaUrl.contains(".m3u8", true) -> "hls"
+                        else -> "video"
+                    }
+                    cands.add(Cand(mediaUrl, "321Movies Player", "Player page", declared, 0))
+                }
+            }
 
             if (cands.isNotEmpty()) {
                 // ── PHASE 1 ──
@@ -722,22 +1006,25 @@ class Phim321Provider : MainAPI() {
                 }
 
                 // ── PHASE 3 ──
-                if (ok.isEmpty()) {
+                if (ok.isEmpty() && !playerPageTried) {
                     log.append("\n── PHASE 3: Intercept player ──\n")
-                    val pagePath = if (ref.tv && ref.season != null && ref.episode != null)
-                        "$mainUrl/tv/${ref.id}/${ref.season}/${ref.episode}"
-                    else if (ref.tv) "$mainUrl/tv/${ref.id}"
-                    else "$mainUrl/movie/${ref.id}"
-                    val m3u8 = interceptM3u8FromPlayer(pagePath, log)
-                    if (m3u8 != null) {
-                        val host = runCatching { URI(m3u8).host }.getOrNull().orEmpty()
-                        val cookie = CookieManager.getInstance().getCookie(m3u8).orEmpty()
+                    val pagePath = playerPageUrl(ref)
+                    val mediaUrl = interceptMediaFromPlayer(pagePath, log)
+                    if (mediaUrl != null) {
+                        val host = runCatching { URI(mediaUrl).host }.getOrNull().orEmpty()
+                        val cookie = CookieManager.getInstance().getCookie(mediaUrl).orEmpty()
                         val hs = mutableMapOf(
                             "User-Agent" to ua, "Referer" to "https://$host/", "Accept" to "*/*"
                         )
                         if (cookie.isNotBlank()) hs["Cookie"] = cookie
-                        ok.add(Cand(m3u8, "Player", "Player (WebView)", "hls", 0)
-                            to Verdict("ok", true, hs, "player-intercept", m3u8))
+                        val mediaType = when {
+                            mediaUrl.contains(".mpd", true) -> ExtractorLinkType.DASH
+                            mediaUrl.contains(".m3u8", true) -> ExtractorLinkType.M3U8
+                            else -> ExtractorLinkType.VIDEO
+                        }
+                        ok.add(Cand(mediaUrl, "321Movies Player", "Player (WebView)", mediaType.name, 0)
+                            to Verdict("ok", mediaType == ExtractorLinkType.M3U8, hs,
+                                "player-intercept", mediaUrl, mediaType))
                     }
                 }
 
@@ -793,7 +1080,7 @@ class Phim321Provider : MainAPI() {
 
                         for ((embedUrl, label) in embedUrls) {
                             log.append("  [webview-free] $label: ${embedUrl.take(70)}\n")
-                            val m3u8 = interceptM3u8FromPlayer(embedUrl, log)
+                            val m3u8 = interceptMediaFromPlayer(embedUrl, log)
                             if (m3u8 != null) {
                                 val host = runCatching { URI(m3u8).host }.getOrNull().orEmpty()
                                 val cookie = CookieManager.getInstance().getCookie(m3u8).orEmpty()
@@ -835,11 +1122,22 @@ class Phim321Provider : MainAPI() {
                     val n = (names[disp] ?: 0) + 1
                     names[disp] = n
                     if (n > 1) disp += " #$n"
-                    val isM3u8 = if (v.state == "ok") v.m3u8
-                                 else c.declared.equals("hls", true) || c.url.contains(".m3u8", true)
+                    val linkType = v.linkType ?: when {
+                        c.declared.contains("dash", true) || c.declared.contains("mpd", true) ->
+                            ExtractorLinkType.DASH
+                        c.declared.contains("hls", true) || c.declared.contains("m3u8", true) ->
+                            ExtractorLinkType.M3U8
+                        else -> {
+                            val p = runCatching { URI(v.url ?: c.url).path.orEmpty() }.getOrDefault("")
+                            when {
+                                p.endsWith(".mpd", true) -> ExtractorLinkType.DASH
+                                p.endsWith(".m3u8", true) -> ExtractorLinkType.M3U8
+                                else -> ExtractorLinkType.VIDEO
+                            }
+                        }
+                    }
                     val finalHeaders = mergeHeaders(siteHeaders(), v.headers, embeddedHeaders(c.url))
-                    callback(newExtractorLink(name, disp, v.url ?: c.url,
-                        if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO) {
+                    callback(newExtractorLink(name, disp, v.url ?: c.url, linkType) {
                         this.referer = finalHeaders["Referer"] ?: "$mainUrl/"
                         this.quality = if (unverified) 100
                         else heightOf(c.label).let { if (it > 0) qualityValue(it) else Qualities.P720.value }
@@ -850,12 +1148,13 @@ class Phim321Provider : MainAPI() {
             }
 
             if (!found) log.append("NO_STREAMS\n")
+            recordStage("LINKS", "done found=$found verified=$verified")
             return found
         } catch (e: Exception) {
             log.append("EXCEPTION: ${e.javaClass.simpleName}: ${e.message}\n")
             return found
         } finally {
-            if (DEBUG && (!found || verified == 0)) copyLog(log.toString())
+            if (DEBUG) copyLog(diagnosticSnapshot() + log.toString())
         }
     }
 
@@ -868,6 +1167,18 @@ class Phim321Provider : MainAPI() {
             "vtt", "webvtt" -> "vtt"; "ass" -> "ass"; "ssa" -> "ssa"; else -> "srt"
         }
         return "$url#file.$ext"
+    }
+
+    private fun isVietnameseSubtitle(label: String): Boolean {
+        val value = label.lowercase()
+        return value == "vi" || value == "vie" || value.startsWith("vi-") ||
+            value.contains("tiếng việt") || value.contains("vietnam")
+    }
+
+    private fun isEnglishSubtitle(label: String): Boolean {
+        val value = label.lowercase()
+        return value == "en" || value == "eng" || value.startsWith("en-") ||
+            value.contains("english") || value.contains("tiếng anh")
     }
 
     private suspend fun fetchSubtitlesFromOpenSubtitles(tmdbId: String, callback: (SubtitleFile) -> Unit) {
@@ -920,49 +1231,169 @@ class Phim321Provider : MainAPI() {
         }
     }
 
-    private suspend fun fetchSubtitlesFromSubDL(tmdbId: String, callback: (SubtitleFile) -> Unit) {
-        if (subDLAPIKey.isBlank()) return
-        val enc = URLEncoder.encode(subDLAPIKey, "UTF-8")
-        for (type in listOf("movie", "tv")) {
-            runCatching {
-                val url = "https://api.subdl.com/api/v1/subtitles" +
-                    "?api_key=$enc&tmdb_id=$tmdbId&type=$type&languages=VI,EN"
-                val resp = app.get(url, headers = mapOf("User-Agent" to ua,
-                    "Accept" to "application/json"), timeout = 10L)
-                if (resp.code !in 200..299) return@runCatching
-                val json = JSONObject(resp.text)
-                if (!json.optBoolean("status", false)) return@runCatching
-                val arr = json.optJSONArray("subtitles") ?: return@runCatching
-                for (i in 0 until minOf(arr.length(), 10)) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val lang = item.optString("language", "").lowercase()
-                    val rawPath = item.optString("url", "").trim()
-                    if (rawPath.isBlank()) continue
-                    val zipUrl = when {
-                        rawPath.startsWith("http", true) -> rawPath
-                        rawPath.startsWith("/") -> "https://dl.subdl.com$rawPath"
-                        else -> "https://dl.subdl.com/$rawPath"
-                    }
-                    val label = when {
-                        lang.contains("vietnam") || lang == "vi" || lang == "vie" -> "Tiếng Việt • SubDL"
-                        lang.contains("english") || lang == "en" || lang == "eng" -> "English • SubDL"
-                        else -> continue
-                    }
-                    callback(SubtitleFile(label, zipUrl))
+    private suspend fun fetchSubtitlesFromOpenSubtitlesV1(ref: Ref, callback: (SubtitleFile) -> Unit) {
+        val key = subtitleSetting(KEY_OPENSUB)
+        if (key.isBlank()) return
+        val query = buildString {
+            append("tmdb_id=").append(ref.id)
+            append("&languages=vi,en")
+            if (ref.tv && ref.season != null && ref.episode != null) {
+                append("&season_number=").append(ref.season)
+                append("&episode_number=").append(ref.episode)
+            }
+        }
+        val headers = mapOf(
+            "Api-Key" to key,
+            "User-Agent" to "Phim321 CloudStream Extension v11",
+            "Accept" to "application/json"
+        )
+        val search = runCatching {
+            app.get("https://api.opensubtitles.com/api/v1/subtitles?$query",
+                headers = headers, timeout = 10L)
+        }.getOrNull() ?: return
+        if (search.code !in 200..299) return
+        val data = runCatching { JSONObject(search.text).optJSONArray("data") }.getOrNull() ?: return
+        val rows = (0 until data.length()).mapNotNull { data.optJSONObject(it) }
+        val vietnamese = rows.filter {
+            val language = it.optJSONObject("attributes")?.optString("language", "").orEmpty()
+            isVietnameseSubtitle(language)
+        }
+        val english = rows.filter {
+            val language = it.optJSONObject("attributes")?.optString("language", "").orEmpty()
+            isEnglishSubtitle(language)
+        }
+        val candidates = if (vietnamese.isNotEmpty()) vietnamese.take(2) else english.take(2)
+
+        for (item in candidates) {
+            val attributes = item.optJSONObject("attributes") ?: continue
+            val language = attributes.optString("language", "")
+            val files = attributes.optJSONArray("files") ?: continue
+            val file = (0 until files.length()).mapNotNull { files.optJSONObject(it) }
+                .firstOrNull {
+                    it.optString("file_name", "").endsWith(".srt", true) ||
+                        it.optString("file_name", "").endsWith(".vtt", true)
+                } ?: files.optJSONObject(0) ?: continue
+            val fileId = file.optLong("file_id", 0L)
+            if (fileId <= 0L) continue
+
+            val download = runCatching {
+                app.post(
+                    "https://api.opensubtitles.com/api/v1/download",
+                    data = mapOf("file_id" to fileId.toString(), "sub_format" to "srt"),
+                    headers = headers,
+                    timeout = 10L
+                )
+            }.getOrNull() ?: continue
+            if (download.code !in 200..299) continue
+            val directUrl = runCatching { JSONObject(download.text).optString("link", "") }
+                .getOrDefault("")
+            if (!directUrl.startsWith("http")) continue
+            val label = if (isVietnameseSubtitle(language)) "Tiếng Việt • OpenSubtitles API"
+                else "English • OpenSubtitles API"
+            callback(SubtitleFile(label, directUrl))
+        }
+    }
+
+    private suspend fun fetchSubtitlesFromSubDL(ref: Ref, callback: (SubtitleFile) -> Unit) {
+        val key = subtitleSetting(KEY_SUBDL)
+        if (key.isBlank()) return
+        val query = buildString {
+            append("api_key=").append(URLEncoder.encode(key, "UTF-8"))
+            append("&tmdb_id=").append(ref.id)
+            append("&type=").append(if (ref.tv) "tv" else "movie")
+            append("&languages=VI,EN&unpack=1&subs_per_page=10")
+            if (ref.tv && ref.season != null && ref.episode != null) {
+                append("&season_number=").append(ref.season)
+                append("&episode_number=").append(ref.episode)
+            }
+        }
+        val response = runCatching {
+            app.get("https://api.subdl.com/api/v1/subtitles?$query",
+                headers = mapOf("User-Agent" to ua, "Accept" to "application/json"), timeout = 10L)
+        }.getOrNull() ?: return
+        if (response.code !in 200..299) return
+        val json = runCatching { JSONObject(response.text) }.getOrNull() ?: return
+        if (!json.optBoolean("status", false)) return
+        val rows = json.optJSONArray("subtitles") ?: return
+        for (i in 0 until minOf(rows.length(), 10)) {
+            val item = rows.optJSONObject(i) ?: continue
+            val files = item.optJSONArray("unpack_files") ?: continue
+            for (j in 0 until files.length()) {
+                val file = files.optJSONObject(j) ?: continue
+                if (ref.tv && ref.season != null &&
+                    file.optInt("season", ref.season) != ref.season) continue
+                if (ref.tv && ref.episode != null &&
+                    file.optInt("episode", ref.episode) != ref.episode) continue
+                val language = file.optString("language", item.optString("language", ""))
+                val label = when {
+                    isVietnameseSubtitle(language) -> "Tiếng Việt • SubDL"
+                    isEnglishSubtitle(language) -> "English • SubDL"
+                    else -> continue
                 }
+                val rawUrl = file.optString("url", "").trim()
+                if (rawUrl.isBlank()) continue
+                val directUrl = when {
+                    rawUrl.startsWith("http", true) -> rawUrl
+                    rawUrl.startsWith("/") -> "https://dl.subdl.com$rawUrl"
+                    else -> "https://dl.subdl.com/$rawUrl"
+                }
+                callback(SubtitleFile(label, appendSubExtFragment(directUrl,
+                    file.optString("format", "srt"))))
             }
         }
     }
 
-    private fun copyLog(text: String) {
+    private suspend fun fetchSubtitlesFromWyzie(ref: Ref, callback: (SubtitleFile) -> Unit) {
+        val key = subtitleSetting(KEY_WYZIE)
+        if (key.isBlank()) return
+        val query = buildString {
+            append("id=").append(ref.id)
+            append("&language=vi,en&format=srt,vtt,ass")
+            if (ref.tv && ref.season != null && ref.episode != null) {
+                append("&season=").append(ref.season)
+                append("&episode=").append(ref.episode)
+            }
+            append("&key=").append(URLEncoder.encode(key, "UTF-8"))
+        }
+        val response = runCatching {
+            app.get("https://sub.wyzie.io/search?$query",
+                headers = mapOf("User-Agent" to ua, "Accept" to "application/json"), timeout = 10L)
+        }.getOrNull() ?: return
+        if (response.code !in 200..299) return
+        val rows = runCatching { JSONArray(response.text) }.getOrNull() ?: return
+        for (i in 0 until rows.length()) {
+            val item = rows.optJSONObject(i) ?: continue
+            val language = item.optString("language", "")
+            val label = when {
+                isVietnameseSubtitle(language) -> "Tiếng Việt • Wyzie"
+                isEnglishSubtitle(language) -> "English • Wyzie"
+                else -> continue
+            }
+            val url = item.optString("url", "").trim()
+            if (url.startsWith("http")) {
+                callback(SubtitleFile(label, appendSubExtFragment(url, item.optString("format", "srt"))))
+            }
+        }
+    }
+
+    private fun copyLog(text: String, showToast: Boolean = true) {
         runCatching {
+            val safeText = text
+                .replace(Regex("(?i)([?&](?:api_key|apikey|token|key|auth|signature|passphrase|password)=)[^&\\s]+")) {
+                    it.groupValues[1] + "[redacted]"
+                }
+                .replace(Regex("(?im)^(Cookie|Authorization):.*$")) {
+                    it.groupValues[1] + ": [redacted]"
+                }
             val act = com.lagradost.cloudstream3.CommonActivity.activity ?: return
             act.runOnUiThread {
                 runCatching {
                     val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("321Phim log", text.take(60000)))
-                    android.widget.Toast.makeText(act, "Đã chép log 321Phim vào clipboard",
-                        android.widget.Toast.LENGTH_SHORT).show()
+                    cm.setPrimaryClip(ClipData.newPlainText("321Phim log", safeText.take(60000)))
+                    if (showToast) {
+                        android.widget.Toast.makeText(act, "Đã chép log 321Phim vào clipboard",
+                            android.widget.Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
