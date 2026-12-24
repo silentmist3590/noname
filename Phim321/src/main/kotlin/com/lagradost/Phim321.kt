@@ -447,6 +447,13 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
         val linkType: ExtractorLinkType? = null
     )
 
+    private data class HttpPayload(
+        val code: Int,
+        val body: String,
+        val mime: String,
+        val finalUrl: String
+    )
+
     private fun blockingGet(
         client: OkHttpClient,
         url: String,
@@ -606,7 +613,7 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
     private fun getBytes(
         client: OkHttpClient, url: String, headers: Map<String, String>,
         range: String?, limit: Long
-    ): Triple<Int, String, String> {
+    ): HttpPayload {
         return try {
             val rb = Request.Builder().url(url)
             headers.forEach { (k, v) -> rb.header(k, v) }
@@ -616,13 +623,18 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
                 val bytes = runCatching { response.peekBody(limit).bytes() }.getOrDefault(ByteArray(0))
                 val body = String(bytes, Charsets.ISO_8859_1)
                 val mime = response.header("Content-Type").orEmpty()
-                if (response.code == 200 || response.code == 206) Triple(response.code, body, mime)
-                else Triple(response.code, body.take(300).replace('\n', ' '), mime)
+                HttpPayload(
+                    response.code,
+                    if (response.code == 200 || response.code == 206) body
+                    else body.take(300).replace('\n', ' '),
+                    mime,
+                    response.request.url.toString()
+                )
             }
         } catch (e: UnknownHostException) {
-            Triple(-1, "dns", "")
+            HttpPayload(-1, "dns", "", url)
         } catch (e: Exception) {
-            Triple(0, e.message ?: e.javaClass.simpleName, "")
+            HttpPayload(0, e.message ?: e.javaClass.simpleName, "", url)
         }
     }
 
@@ -652,27 +664,123 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
         }
     }
 
-    private fun chain(client: OkHttpClient, url: String, headers: Map<String, String>): Verdict {
-        // Small ranged read; don't download a large part of the stream just to inspect it.
-        val (code, body, mime) = getBytes(client, url, headers, "bytes=0-8191", 8192)
-        if (code == -1) return Verdict("dead", false, note = "DNS")
-        if (code != 200 && code != 206) {
-            val state = if (code == 401 || code == 403 || code == 429 || code == 0) "unknown" else "dead"
-            return Verdict(state, false, note = "HTTP $code ${body.take(160)}")
+    private fun failedProbe(code: Int, detail: String, stage: String): Verdict {
+        val state = when {
+            code == 401 || code == 403 -> "blocked"
+            code == 404 || code == 410 || (code in 400..499 && code != 408 && code != 429) -> "dead"
+            code == 0 || code == -1 || code == 408 || code == 429 || code in 500..599 -> "unknown"
+            else -> "dead"
         }
-        val head = body.replace("\uFEFF", "").trimStart()
-        val type = sniffLinkType(url, body, mime)
-        if (type == null) {
-            if (Regex("^<(!doctype|html)", RegexOption.IGNORE_CASE).containsMatchIn(head)) {
-                return Verdict("unknown", false, note = "HTTP $code HTML response: ${head.take(160)}")
+        return Verdict(state, false, note = "$stage HTTP $code ${detail.take(140)}")
+    }
+
+    private fun resolvePlaylistUri(baseUrl: String, rawUri: String): String? = runCatching {
+        val cleaned = rawUri.trim().trim('"').replace(" ", "%20")
+        val parsed = URI(cleaned)
+        val resolved = if (parsed.isAbsolute) parsed else URI(baseUrl).resolve(parsed)
+        resolved.toString().takeIf { it.startsWith("http://") || it.startsWith("https://") }
+    }.getOrNull()
+
+    private fun firstHlsVariant(playlist: String): String? {
+        val lines = playlist.removePrefix("\uFEFF").lineSequence().map { it.trim() }.toList()
+        for (i in lines.indices) {
+            if (!lines[i].startsWith("#EXT-X-STREAM-INF", true)) continue
+            val next = (i + 1 until lines.size)
+                .firstOrNull { lines[it].isNotBlank() && !lines[it].startsWith("#") }
+            if (next != null) return lines[next]
+        }
+        return Regex("""(?i)#EXT-X-I-FRAME-STREAM-INF:[^\r\n]*URI="([^"]+)"""")
+            .find(playlist)?.groupValues?.getOrNull(1)
+    }
+
+    private fun firstHlsSegment(playlist: String): String? {
+        val mapUri = Regex("""(?i)#EXT-X-MAP:[^\r\n]*URI="([^"]+)"""")
+            .find(playlist)?.groupValues?.getOrNull(1)
+        if (!mapUri.isNullOrBlank()) return mapUri
+
+        val lines = playlist.removePrefix("\uFEFF").lineSequence().map { it.trim() }.toList()
+        lines.firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.let { return it }
+
+        // Low-latency HLS may publish PART URIs before a complete segment URI.
+        return Regex("""(?i)#EXT-X-PART:[^\r\n]*URI="([^"]+)"""")
+            .find(playlist)?.groupValues?.getOrNull(1)
+    }
+
+    private fun verifyHls(
+        client: OkHttpClient,
+        manifest: HttpPayload,
+        headers: Map<String, String>
+    ): Verdict {
+        var mediaPlaylist = manifest
+        val variant = firstHlsVariant(manifest.body)
+        if (!variant.isNullOrBlank()) {
+            val variantUrl = resolvePlaylistUri(manifest.finalUrl, variant)
+                ?: return Verdict("unknown", false, note = "HLS master: variant URI không hợp lệ")
+            val child = getBytes(client, variantUrl, headers, null, 16_384)
+            if (child.code != 200 && child.code != 206) {
+                return failedProbe(child.code, child.body, "HLS variant")
             }
-            return Verdict("unknown", false, note = "unrecognized payload; mime=$mime; head=${head.take(100)}")
+            if (sniffLinkType(child.finalUrl, child.body, child.mime) != ExtractorLinkType.M3U8) {
+                return Verdict("unknown", false, note = "HLS variant không trả về media playlist")
+            }
+            mediaPlaylist = child
         }
+
+        val segmentPath = firstHlsSegment(mediaPlaylist.body)
+            ?: return Verdict("unknown", false, note = "HLS playlist không có segment trong 16 KB đầu")
+        val segmentUrl = resolvePlaylistUri(mediaPlaylist.finalUrl, segmentPath)
+            ?: return Verdict("unknown", false, note = "HLS segment URI không hợp lệ")
+        val segment = getBytes(client, segmentUrl, headers, "bytes=0-1023", 1024)
+        if (segment.code != 200 && segment.code != 206) {
+            return failedProbe(segment.code, segment.body, "HLS first segment")
+        }
+
+        val segmentText = segment.body.trimStart().lowercase()
+        val segmentMime = segment.mime.lowercase()
+        if (segment.body.isBlank() || "text/html" in segmentMime ||
+            "application/json" in segmentMime || segmentText.startsWith("<!doctype html") ||
+            segmentText.startsWith("<html")) {
+            return Verdict("unknown", false, note = "HLS segment trả payload rỗng/HTML; mime=${segment.mime}")
+        }
+
+        val segmentHost = runCatching { URI(segment.finalUrl).host }.getOrNull().orEmpty()
         return Verdict(
             "ok",
-            type == ExtractorLinkType.M3U8,
+            true,
             headers = headers,
-            note = "media confirmed: $type; mime=$mime",
+            note = "HLS đã kiểm tra manifest + segment đầu; HTTP ${segment.code}; host=$segmentHost",
+            linkType = ExtractorLinkType.M3U8
+        )
+    }
+
+    private fun chain(client: OkHttpClient, url: String, headers: Map<String, String>): Verdict {
+        // Read only a small prefix; never download a full video during source discovery.
+        val response = getBytes(client, url, headers, "bytes=0-16383", 16_384)
+        if (response.code != 200 && response.code != 206) {
+            return failedProbe(response.code, response.body, "media")
+        }
+
+        val head = response.body.replace("\uFEFF", "").trimStart()
+        val type = sniffLinkType(response.finalUrl, response.body, response.mime)
+        if (type == null) {
+            if (Regex("^<(!doctype|html)", RegexOption.IGNORE_CASE).containsMatchIn(head)) {
+                return Verdict("unknown", false, note = "HTTP ${response.code} HTML response: ${head.take(120)}")
+            }
+            return Verdict("unknown", false,
+                note = "unrecognized payload; mime=${response.mime}; head=${head.take(80)}")
+        }
+
+        if (type == ExtractorLinkType.M3U8) {
+            val hls = verifyHls(client, response, headers)
+            if (hls.state != "ok") return hls
+            return hls.copy(note = hls.note + "; request headers preserved")
+        }
+
+        return Verdict(
+            "ok",
+            false,
+            headers = headers,
+            note = "media confirmed: $type; mime=${response.mime}",
             linkType = type
         )
     }
@@ -1020,7 +1128,8 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
 
                 cands.forEachIndexed { i, c ->
                     val v = verdicts[i]
-                    log.append("  [${v.state}] ${c.family} | ${c.label}\n     ${v.note.take(200)}\n")
+                    val sourceHost = runCatching { URI(c.url).host }.getOrNull().orEmpty()
+                    log.append("  [${v.state}] ${c.family} | ${c.label} | ${sourceHost}\n     ${v.note.take(200)}\n")
                     when (v.state) {
                         "ok" -> ok.add(c to v)
                         "unknown" -> unknown.add(c to v)
@@ -1182,7 +1291,7 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
                             }
                         }
                     }
-                    val finalHeaders = mergeHeaders(siteHeaders(), v.headers, embeddedHeaders(c.url))
+                    val finalHeaders = mergeHeaders(siteHeaders(), embeddedHeaders(c.url), v.headers)
                     callback(newExtractorLink(name, disp, v.url ?: c.url, linkType) {
                         this.referer = finalHeaders["Referer"] ?: "$mainUrl/"
                         this.quality = if (unverified) 100
