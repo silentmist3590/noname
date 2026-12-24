@@ -430,10 +430,10 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
             app.get(piracyUrl, headers = headers, timeout = 8L)
         }.getOrNull()
         if (piracyResponse == null) {
-            log.append("[current-api] piracy-cloud request failed\\n")
+            log.append("[current-api] piracy-cloud request failed\n")
         } else {
             val body = runCatching { piracyResponse.text }.getOrDefault("")
-            log.append("[current-api] piracy-cloud HTTP ${piracyResponse.code}; chars=${body.length}\\n")
+            log.append("[current-api] piracy-cloud HTTP ${piracyResponse.code}; chars=${body.length}\n")
             val json = runCatching { JSONObject(body) }.getOrNull()
             val url = json?.optString("url", "").orEmpty()
             if (json?.optBoolean("found", false) == true && url.startsWith("http")) {
@@ -446,10 +446,10 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
             app.get(embedUrl, headers = headers, timeout = 8L)
         }.getOrNull()
         if (embedResponse == null) {
-            log.append("[current-api] custom-embed request failed\\n")
+            log.append("[current-api] custom-embed request failed\n")
         } else {
             val body = runCatching { embedResponse.text }.getOrDefault("")
-            log.append("[current-api] custom-embed HTTP ${embedResponse.code}; chars=${body.length}\\n")
+            log.append("[current-api] custom-embed HTTP ${embedResponse.code}; chars=${body.length}\n")
             val embeds = runCatching { JSONObject(body).optJSONArray("embeds") }.getOrNull()
             if (embeds != null) {
                 for (i in 0 until embeds.length()) {
@@ -485,7 +485,7 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
                     }
                 }
             }
-            log.append("[current-api] custom embeds parsed=${out.size}\\n")
+            log.append("[current-api] custom embeds parsed=${out.size}\n")
         }
         return out.distinctBy { it.url }
     }
@@ -946,7 +946,7 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
             if (cands.isEmpty()) {
                 playerPageTried = true
                 val playerUrl = playerPageUrl(ref)
-                log.append("\\n-- Direct player-page fallback: $playerUrl --\\n")
+                log.append("\n-- Direct player-page fallback: $playerUrl --\n")
                 val mediaUrl = interceptMediaFromPlayer(playerUrl, log)
                 if (mediaUrl != null && seen.add(mediaUrl)) {
                     val declared = when {
