@@ -12,7 +12,6 @@ include(":Movies321")
 include(":CineHD")
 include(":Phim321")
 include(":CineJoy")
-include(":MovieAPI")
 include(":Hicine")
 include(":Moviehub")
 rootProject.name = "CloudstreamPlugins"
