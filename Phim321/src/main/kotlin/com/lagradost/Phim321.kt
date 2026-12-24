@@ -1220,36 +1220,84 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
         }
     }
 
-    private suspend fun fetchSubtitlesFromSubDL(tmdbId: String, callback: (SubtitleFile) -> Unit) {
-        if (subDLAPIKey.isBlank()) return
-        val enc = URLEncoder.encode(subDLAPIKey, "UTF-8")
-        for (type in listOf("movie", "tv")) {
-            runCatching {
-                val url = "https://api.subdl.com/api/v1/subtitles" +
-                    "?api_key=$enc&tmdb_id=$tmdbId&type=$type&languages=VI,EN"
-                val resp = app.get(url, headers = mapOf("User-Agent" to ua,
-                    "Accept" to "application/json"), timeout = 10L)
-                if (resp.code !in 200..299) return@runCatching
-                val json = JSONObject(resp.text)
-                if (!json.optBoolean("status", false)) return@runCatching
-                val arr = json.optJSONArray("subtitles") ?: return@runCatching
-                for (i in 0 until minOf(arr.length(), 10)) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val lang = item.optString("language", "").lowercase()
-                    val rawPath = item.optString("url", "").trim()
-                    if (rawPath.isBlank()) continue
-                    val zipUrl = when {
-                        rawPath.startsWith("http", true) -> rawPath
-                        rawPath.startsWith("/") -> "https://dl.subdl.com$rawPath"
-                        else -> "https://dl.subdl.com/$rawPath"
-                    }
-                    val label = when {
-                        lang.contains("vietnam") || lang == "vi" || lang == "vie" -> "Tiếng Việt • SubDL"
-                        lang.contains("english") || lang == "en" || lang == "eng" -> "English • SubDL"
-                        else -> continue
-                    }
-                    callback(SubtitleFile(label, zipUrl))
+    private suspend fun fetchSubtitlesFromSubDL(ref: Ref, callback: (SubtitleFile) -> Unit) {
+        val key = subtitleSetting(KEY_SUBDL)
+        if (key.isBlank()) return
+        val query = buildString {
+            append("api_key=").append(URLEncoder.encode(key, "UTF-8"))
+            append("&tmdb_id=").append(ref.id)
+            append("&type=").append(if (ref.tv) "tv" else "movie")
+            append("&languages=VI,EN&unpack=1&subs_per_page=10")
+            if (ref.tv && ref.season != null && ref.episode != null) {
+                append("&season_number=").append(ref.season)
+                append("&episode_number=").append(ref.episode)
+            }
+        }
+        val response = runCatching {
+            app.get("https://api.subdl.com/api/v1/subtitles?$query",
+                headers = mapOf("User-Agent" to ua, "Accept" to "application/json"), timeout = 10L)
+        }.getOrNull() ?: return
+        if (response.code !in 200..299) return
+        val json = runCatching { JSONObject(response.text) }.getOrNull() ?: return
+        if (!json.optBoolean("status", false)) return
+        val rows = json.optJSONArray("subtitles") ?: return
+        for (i in 0 until minOf(rows.length(), 10)) {
+            val item = rows.optJSONObject(i) ?: continue
+            val files = item.optJSONArray("unpack_files") ?: continue
+            for (j in 0 until files.length()) {
+                val file = files.optJSONObject(j) ?: continue
+                if (ref.tv && ref.season != null &&
+                    file.optInt("season", ref.season) != ref.season) continue
+                if (ref.tv && ref.episode != null &&
+                    file.optInt("episode", ref.episode) != ref.episode) continue
+                val language = file.optString("language", item.optString("language", ""))
+                val label = when {
+                    isVietnameseSubtitle(language) -> "Tiếng Việt • SubDL"
+                    isEnglishSubtitle(language) -> "English • SubDL"
+                    else -> continue
                 }
+                val rawUrl = file.optString("url", "").trim()
+                if (rawUrl.isBlank()) continue
+                val directUrl = when {
+                    rawUrl.startsWith("http", true) -> rawUrl
+                    rawUrl.startsWith("/") -> "https://dl.subdl.com$rawUrl"
+                    else -> "https://dl.subdl.com/$rawUrl"
+                }
+                callback(SubtitleFile(label, appendSubExtFragment(directUrl,
+                    file.optString("format", "srt"))))
+            }
+        }
+    }
+
+    private suspend fun fetchSubtitlesFromWyzie(ref: Ref, callback: (SubtitleFile) -> Unit) {
+        val key = subtitleSetting(KEY_WYZIE)
+        if (key.isBlank()) return
+        val query = buildString {
+            append("id=").append(ref.id)
+            append("&language=vi,en&format=srt,vtt,ass")
+            if (ref.tv && ref.season != null && ref.episode != null) {
+                append("&season=").append(ref.season)
+                append("&episode=").append(ref.episode)
+            }
+            append("&key=").append(URLEncoder.encode(key, "UTF-8"))
+        }
+        val response = runCatching {
+            app.get("https://sub.wyzie.io/search?$query",
+                headers = mapOf("User-Agent" to ua, "Accept" to "application/json"), timeout = 10L)
+        }.getOrNull() ?: return
+        if (response.code !in 200..299) return
+        val rows = runCatching { JSONArray(response.text) }.getOrNull() ?: return
+        for (i in 0 until rows.length()) {
+            val item = rows.optJSONObject(i) ?: continue
+            val language = item.optString("language", "")
+            val label = when {
+                isVietnameseSubtitle(language) -> "Tiếng Việt • Wyzie"
+                isEnglishSubtitle(language) -> "English • Wyzie"
+                else -> continue
+            }
+            val url = item.optString("url", "").trim()
+            if (url.startsWith("http")) {
+                callback(SubtitleFile(label, appendSubExtFragment(url, item.optString("format", "srt"))))
             }
         }
     }
