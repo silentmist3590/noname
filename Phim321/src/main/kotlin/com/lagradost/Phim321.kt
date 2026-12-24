@@ -33,10 +33,10 @@ import java.util.concurrent.TimeUnit
 
 private const val DEBUG = true
 private const val PHIM321_PREFS = "Phim321SubtitleSettings"
-private const val KEY_OPENSUB = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
-private const val KEY_TMDB = "c3d997893bf55c01f39f821b53781547"
-private const val KEY_SUBDL = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
-private const val KEY_WYZIE = "wyzie-nqcqvfbyn1usfhn97uzkidw4rzqmvxwh"
+private const val KEY_OPENSUB = "opensubtitles_api_key"
+private const val KEY_TMDB = "tmdb_credential"
+private const val KEY_SUBDL = "subdl_api_key"
+private const val KEY_WYZIE = "wyzie_api_key"
 
 @CloudstreamPlugin
 class Phim321Plugin : Plugin() {
@@ -81,7 +81,7 @@ class Phim321Plugin : Plugin() {
         val openSub = addKeyField("OpenSubtitles API key", KEY_OPENSUB)
         val subDl = addKeyField("SubDL API key", KEY_SUBDL)
         val wyzie = addKeyField("Wyzie Subs API key", KEY_WYZIE)
-        val tmdb = addKeyField("TMDB Read Access Token", KEY_TMDB)
+        val tmdb = addKeyField("TMDB API Key (v3) hoặc Read Access Token (v4)", KEY_TMDB)
         val scroll = ScrollView(context).apply { addView(root) }
 
         AlertDialog.Builder(context)
@@ -168,19 +168,65 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
     private var tmdbPrefer = 0
 
     private suspend fun tmdbGet(path: String, langCode: String = "vi-VN"): JSONObject? {
-        val token = subtitleSetting(KEY_TMDB)
-        if (token.isBlank()) return null
-        val sep = if (path.contains("?")) "&" else "?"
-        val headers = mapOf("Authorization" to "Bearer $token", "Accept" to "application/json")
+        val credential = subtitleSetting(KEY_TMDB)
+        if (credential.isBlank()) {
+            recordStage("TMDB", "credential missing; enter API key/token in Phim321 plugin settings")
+            return null
+        }
+
+        // TMDB v4 Read Access Tokens are JWTs (three dot-separated segments).
+        // TMDB v3 API keys are sent as the api_key query parameter, not as Bearer tokens.
+        val isV4ReadToken = Regex("^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$")
+            .matches(credential)
+        val headers = if (isV4ReadToken) {
+            mapOf("Authorization" to "Bearer $credential", "Accept" to "application/json")
+        } else {
+            mapOf("Accept" to "application/json")
+        }
+
+        var requestPath = path
+        var separator = if (requestPath.contains("?")) "&" else "?"
+        if (!isV4ReadToken) {
+            requestPath += separator + "api_key=" + URLEncoder.encode(credential, "UTF-8")
+            separator = "&"
+        }
+        requestPath += separator + "language=" + URLEncoder.encode(langCode, "UTF-8")
+
         for (round in 0 until 2) {
             for (k in tmdbHosts.indices) {
                 val hi = (tmdbPrefer + k) % tmdbHosts.size
-                val url = "${tmdbHosts[hi]}$path${sep}language=$langCode"
-                val resp = runCatching { app.get(url, headers = headers, timeout = 15L) }.getOrNull() ?: continue
-                val body = runCatching { resp.text }.getOrDefault("")
-                val obj = runCatching { JSONObject(body) }.getOrNull()
-                if (obj != null && !obj.has("status_code")) { tmdbPrefer = hi; return obj }
-                if (obj != null && obj.optInt("status_code") == 34) return null
+                val url = "${tmdbHosts[hi]}$requestPath"
+                val response = runCatching {
+                    app.get(url, headers = headers, timeout = 15L)
+                }.getOrNull()
+
+                if (response == null) {
+                    recordStage("TMDB", "host=${tmdbHosts[hi]}; route=${path.substringBefore('?')}; network request failed")
+                    continue
+                }
+
+                val body = runCatching { response.text }.getOrDefault("")
+                val json = runCatching { JSONObject(body) }.getOrNull()
+                val apiStatus = json?.optInt("status_code", 0) ?: 0
+                val apiMessage = json?.optString("status_message", "").orEmpty()
+                    .replace(Regex("[\\r\\n]+"), " ")
+                    .take(140)
+
+                if (response.code in 200..299 && json != null && !json.has("status_code")) {
+                    tmdbPrefer = hi
+                    recordStage(
+                        "TMDB",
+                        "auth=${if (isV4ReadToken) "v4 bearer" else "v3 api_key"}; route=${path.substringBefore('?')}; HTTP=${response.code}; results=${json.optJSONArray("results")?.length() ?: "detail"}"
+                    )
+                    return json
+                }
+
+                recordStage(
+                    "TMDB",
+                    "auth=${if (isV4ReadToken) "v4 bearer" else "v3 api_key"}; route=${path.substringBefore('?')}; HTTP=${response.code}; status_code=$apiStatus; message=$apiMessage"
+                )
+                if (apiStatus == 34) return null
+                if (response.code in 400..499 && response.code != 429) continue
             }
             if (round == 0) Thread.sleep(300)
         }
@@ -242,7 +288,7 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
         val total = res?.optInt("total_pages", 1) ?: 1
         val hasNext = page < total && page < 20
         recordStage("HOME", "section=${request.name}; path=$path; page=$page; items=${items.size}; hasNext=$hasNext")
-        copyLog(diagnosticSnapshot(), showToast = false)
+        copyLog(diagnosticSnapshot(), showToast = items.isEmpty())
         return newHomePageResponse(request.name, items, hasNext = hasNext)
     }
 
