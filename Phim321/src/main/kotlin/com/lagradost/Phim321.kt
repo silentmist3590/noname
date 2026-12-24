@@ -321,7 +321,8 @@ class Phim321Provider : MainAPI() {
         val m3u8: Boolean,
         val headers: Map<String, String>? = null,
         val note: String = "",
-        val url: String? = null
+        val url: String? = null,
+        val linkType: ExtractorLinkType? = null
     )
 
     private fun blockingGet(
@@ -554,7 +555,7 @@ class Phim321Provider : MainAPI() {
         )
     }
 
-    private fun embeddedHeaders(url: String): Map<String, String>? {    private fun embeddedHeaders(url: String): Map<String, String>? = runCatching {
+    private fun embeddedHeaders(url: String): Map<String, String>? = runCatching {
         val raw = Regex("[?&]headers=([^&]+)").find(url)?.groupValues?.get(1)
             ?: return@runCatching null
         val j = JSONObject(java.net.URLDecoder.decode(raw, "UTF-8"))
@@ -648,50 +649,73 @@ class Phim321Provider : MainAPI() {
         }
     }
 
-    private suspend fun interceptM3u8FromPlayer(pageUrl: String, log: StringBuilder): String? {
-        log.append("  [webview] Intercept $pageUrl\n")
+    private suspend fun interceptMediaFromPlayer(pageUrl: String, log: StringBuilder): String? {
+        log.append("  [webview] Intercept player page: $pageUrl\n")
         return try {
             val resolver = WebViewResolver(
-                interceptUrl = Regex("""(?i)\.m3u8(\?|$)|/playlist\.m3u8"""),
+                interceptUrl = Regex("""(?i)\.(?:m3u8|mpd|mp4|m4v|ts)(?:[?#]|$)|/playlist\.m3u8"""),
                 additionalUrls = emptyList(),
-                userAgent = null, useOkhttp = false,
+                userAgent = null,
+                useOkhttp = false,
                 script = """
                     (function() {
-                        var clicked = {};
-                        function tryClick() {
-                            var sels = ['.play-btn','.btn-play','button.play','[data-action=play]',
-                                '#play','#btn-play','.server-item','.server-btn','.watch-btn',
-                                'button[aria-label*=play i]','.vjs-big-play-button','.jw-icon-playback',
-                                'a[href*=watch]','a[href*=play]','[class*=Player]','[class*=Server]'];
-                            for (var i=0;i<sels.length;i++) {
-                                var list = document.querySelectorAll(sels[i]);
-                                for (var j=0;j<list.length;j++) {
-                                    var el = list[j];
-                                    var key = sels[i] + ':' + j;
-                                    if (clicked[key]) continue;
-                                    clicked[key] = 1;
-                                    try { el.click(); } catch(e) {}
+                        var text = (document.body && document.body.innerText || '').toLowerCase();
+                        if (text.indexOf('please read this disclaimer') >= 0 ||
+                            text.indexOf('before you watch') >= 0) return 'CONSENT_REQUIRED';
+                        var selectors = [
+                            '.vjs-big-play-button',
+                            '.jw-icon-playback',
+                            'button[aria-label="Play"]',
+                            'button[title="Play"]',
+                            '[data-media-button="play"]',
+                            'button.play-btn',
+                            '.play-btn'
+                        ];
+                        var tries = 0;
+                        var timer = setInterval(function() {
+                            var pageText = (document.body && document.body.innerText || '').toLowerCase();
+                            if (pageText.indexOf('please read this disclaimer') >= 0 ||
+                                pageText.indexOf('before you watch') >= 0) {
+                                clearInterval(timer);
+                                return;
+                            }
+                            for (var i = 0; i < selectors.length; i++) {
+                                var nodes = document.querySelectorAll(selectors[i]);
+                                for (var j = 0; j < nodes.length; j++) {
+                                    var el = nodes[j];
+                                    if (el && el.offsetParent !== null && !el.disabled) {
+                                        try { el.click(); } catch (e) {}
+                                        clearInterval(timer);
+                                        return;
+                                    }
                                 }
                             }
-                        }
-                        setInterval(tryClick, 1500);
+                            tries++;
+                            if (tries >= 10) clearInterval(timer);
+                        }, 1200);
+                        return 'PLAYER_PAGE_READY';
                     })();
                 """.trimIndent(),
-                scriptCallback = null, timeout = 20_000L
+                scriptCallback = { state ->
+                    if (state.contains("CONSENT_REQUIRED")) {
+                        log.append("  [webview] Website notice requires human acknowledgement; no notice buttons were auto-accepted.\n")
+                    }
+                },
+                timeout = 18_000L
             )
-            val (req, _) = resolver.resolveUsingWebView(
+            val (request, _) = resolver.resolveUsingWebView(
                 Request.Builder().url(pageUrl).header("User-Agent", ua).build()
             )
-            val m3u8 = req?.url?.toString()
-            if (m3u8 != null && m3u8.contains(".m3u8", true)) {
-                log.append("  [webview] OK m3u8: ${m3u8.take(150)}\n")
-                m3u8
+            val mediaUrl = request?.url?.toString()
+            if (!mediaUrl.isNullOrBlank()) {
+                log.append("  [webview] Intercepted media request: ${mediaUrl.take(180)}\n")
+                mediaUrl
             } else {
-                log.append("  [webview] Không bắt được (20s)\n")
+                log.append("  [webview] No media request captured (18s).\n")
                 null
             }
         } catch (e: Throwable) {
-            log.append("  [webview] Lỗi: ${e.message?.take(100)}\n")
+            log.append("  [webview] Resolver error: ${e.javaClass.simpleName}: ${e.message?.take(120)}\n")
             null
         }
     }
@@ -835,9 +859,14 @@ class Phim321Provider : MainAPI() {
                 playerPageTried = true
                 val playerUrl = playerPageUrl(ref)
                 log.append("\\n-- Direct player-page fallback: $playerUrl --\\n")
-                val mediaUrl = interceptM3u8FromPlayer(playerUrl, log)
+                val mediaUrl = interceptMediaFromPlayer(playerUrl, log)
                 if (mediaUrl != null && seen.add(mediaUrl)) {
-                    cands.add(Cand(mediaUrl, "321Movies Player", "Player page", "hls", 0))
+                    val declared = when {
+                        mediaUrl.contains(".mpd", true) -> "dash"
+                        mediaUrl.contains(".m3u8", true) -> "hls"
+                        else -> "video"
+                    }
+                    cands.add(Cand(mediaUrl, "321Movies Player", "Player page", declared, 0))
                 }
             }
 
@@ -885,19 +914,25 @@ class Phim321Provider : MainAPI() {
                 }
 
                 // ── PHASE 3 ──
-                if (ok.isEmpty()) {
+                if (ok.isEmpty() && !playerPageTried) {
                     log.append("\n── PHASE 3: Intercept player ──\n")
                     val pagePath = playerPageUrl(ref)
-                    val m3u8 = interceptM3u8FromPlayer(pagePath, log)
-                    if (m3u8 != null) {
-                        val host = runCatching { URI(m3u8).host }.getOrNull().orEmpty()
-                        val cookie = CookieManager.getInstance().getCookie(m3u8).orEmpty()
+                    val mediaUrl = interceptMediaFromPlayer(pagePath, log)
+                    if (mediaUrl != null) {
+                        val host = runCatching { URI(mediaUrl).host }.getOrNull().orEmpty()
+                        val cookie = CookieManager.getInstance().getCookie(mediaUrl).orEmpty()
                         val hs = mutableMapOf(
                             "User-Agent" to ua, "Referer" to "https://$host/", "Accept" to "*/*"
                         )
                         if (cookie.isNotBlank()) hs["Cookie"] = cookie
-                        ok.add(Cand(m3u8, "Player", "Player (WebView)", "hls", 0)
-                            to Verdict("ok", true, hs, "player-intercept", m3u8))
+                        val mediaType = when {
+                            mediaUrl.contains(".mpd", true) -> ExtractorLinkType.DASH
+                            mediaUrl.contains(".m3u8", true) -> ExtractorLinkType.M3U8
+                            else -> ExtractorLinkType.VIDEO
+                        }
+                        ok.add(Cand(mediaUrl, "321Movies Player", "Player (WebView)", mediaType.name, 0)
+                            to Verdict("ok", mediaType == ExtractorLinkType.M3U8, hs,
+                                "player-intercept", mediaUrl, mediaType))
                     }
                 }
 
@@ -953,7 +988,7 @@ class Phim321Provider : MainAPI() {
 
                         for ((embedUrl, label) in embedUrls) {
                             log.append("  [webview-free] $label: ${embedUrl.take(70)}\n")
-                            val m3u8 = interceptM3u8FromPlayer(embedUrl, log)
+                            val m3u8 = interceptMediaFromPlayer(embedUrl, log)
                             if (m3u8 != null) {
                                 val host = runCatching { URI(m3u8).host }.getOrNull().orEmpty()
                                 val cookie = CookieManager.getInstance().getCookie(m3u8).orEmpty()
