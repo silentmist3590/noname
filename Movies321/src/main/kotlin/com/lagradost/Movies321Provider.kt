@@ -882,8 +882,8 @@ class Movies321Provider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     private val playerHosts = listOf(
-        "https://321movies.xyz"
-        "https://321movies.pro"
+        "https://321movies.xyz",
+        "https://321movies.pro",
         "https://321movies.co.uk"
     )
     private val img = "https://image.tmdb.org/t/p/"
