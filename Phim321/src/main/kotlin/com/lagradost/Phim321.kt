@@ -1,10 +1,16 @@
 package com.lagradost
 
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.util.Base64
 import android.webkit.CookieManager
+import android.text.InputType
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
@@ -26,11 +32,71 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 private const val DEBUG = true
+private const val PHIM321_PREFS = "Phim321SubtitleSettings"
+private const val KEY_OPENSUB = "opensubtitles_api_key"
+private const val KEY_SUBDL = "subdl_api_key"
+private const val KEY_WYZIE = "wyzie_api_key"
 
 @CloudstreamPlugin
 class Phim321Plugin : Plugin() {
     override fun load(context: Context) {
-        registerMainAPI(Phim321Provider())
+        val appContext = context.applicationContext
+        openSettings = { settingsContext -> showSubtitleSettings(settingsContext) }
+        registerMainAPI(Phim321Provider(appContext))
+    }
+
+    private fun showSubtitleSettings(context: Context) {
+        val prefs = context.getSharedPreferences(PHIM321_PREFS, Context.MODE_PRIVATE)
+        val density = context.resources.displayMetrics.density
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * density).toInt(), (8 * density).toInt(),
+                (16 * density).toInt(), (8 * density).toInt())
+        }
+
+        fun addKeyField(label: String, key: String): EditText {
+            root.addView(TextView(context).apply {
+                text = label
+                textSize = 14f
+                setPadding(0, (10 * density).toInt(), 0, (3 * density).toInt())
+            })
+            val field = EditText(context).apply {
+                hint = "Dán API key tại đây"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setSingleLine(true)
+                setText(prefs.getString(key, "").orEmpty())
+            }
+            root.addView(field, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            return field
+        }
+
+        root.addView(TextView(context).apply {
+            text = "Key được lưu cục bộ trên thiết bị, không ghi vào mã nguồn."
+            textSize = 12f
+        })
+        val openSub = addKeyField("OpenSubtitles API key", KEY_OPENSUB)
+        val subDl = addKeyField("SubDL API key", KEY_SUBDL)
+        val wyzie = addKeyField("Wyzie Subs API key", KEY_WYZIE)
+        val scroll = ScrollView(context).apply { addView(root) }
+
+        AlertDialog.Builder(context)
+            .setTitle("Phụ đề — cấu hình API")
+            .setView(scroll)
+            .setPositiveButton("Lưu") { _, _ ->
+                prefs.edit()
+                    .putString(KEY_OPENSUB, openSub.text.toString().trim())
+                    .putString(KEY_SUBDL, subDl.text.toString().trim())
+                    .putString(KEY_WYZIE, wyzie.text.toString().trim())
+                    .apply()
+            }
+            .setNeutralButton("Xóa key") { _, _ ->
+                prefs.edit().remove(KEY_OPENSUB).remove(KEY_SUBDL).remove(KEY_WYZIE).apply()
+            }
+            .setNegativeButton("Đóng", null)
+            .show()
     }
 }
 
@@ -43,7 +109,7 @@ class Phim321Plugin : Plugin() {
  * Phase 4a : free streaming APIs qua HTTP probe
  * Phase 4b : free streaming APIs qua WebView intercept (nếu 4a fail)
  */
-class Phim321Provider : MainAPI() {
+class Phim321Provider(private val pluginContext: Context) : MainAPI() {
     override var mainUrl = "https://321movies.pro"
     override var name = "321Phim"
     override val hasMainPage = true
@@ -60,7 +126,6 @@ class Phim321Provider : MainAPI() {
         "frame", "bcine", "cinesrc", "vidgod", "vidlink", "vidsrc", "2embed", "vidcloud", "upcloud"
     )
     private val maxStreams = 20
-    private val subDLAPIKey = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
 
     private val altPlayerProviders = listOf(
         "vixsrc", "vidlink", "vidsrc", "2embed", "superembed",
@@ -295,6 +360,10 @@ class Phim321Provider : MainAPI() {
             if (s.startsWith("http://") || s.startsWith("https://")) s else ""
         }.getOrDefault("")
     }
+
+    private fun subtitleSetting(key: String): String =
+        pluginContext.getSharedPreferences(PHIM321_PREFS, Context.MODE_PRIVATE)
+            .getString(key, "").orEmpty().trim()
 
     private fun siteHeaders(extra: Map<String, String> = emptyMap()): Map<String, String> =
         mapOf("User-Agent" to ua, "Referer" to "$mainUrl/", "Origin" to mainUrl) + extra
