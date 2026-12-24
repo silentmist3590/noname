@@ -896,7 +896,11 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
             runCatching { fetchSubtitlesFromOpenSubtitles(ref.id) { extraSubtitles.add(it) } }
             if (extraSubtitles.count { isVietnameseSubtitle(it.lang) } < 2) {
                 runCatching { fetchSubtitlesFromOpenSubtitlesV1(ref) { extraSubtitles.add(it) } }
+            }
+            if (extraSubtitles.count { isVietnameseSubtitle(it.lang) } < 2) {
                 runCatching { fetchSubtitlesFromSubDL(ref) { extraSubtitles.add(it) } }
+            }
+            if (extraSubtitles.count { isVietnameseSubtitle(it.lang) } < 2) {
                 runCatching { fetchSubtitlesFromWyzie(ref) { extraSubtitles.add(it) } }
             }
             val vietnamese = extraSubtitles.filter { isVietnameseSubtitle(it.lang) }
