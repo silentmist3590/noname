@@ -1,7 +1,7 @@
-version = 14
+version = 15
 
 cloudstream {
-    description = "Phim lẻ và phim bộ từ 321movies.xyz (đa server, đa chất lượng M3U8, phụ đề song song VI/EN, tối ưu Android TV 7 RAM 1GB)"
+    description = "Phim lẻ và phim bộ từ 321movies.pro (đa server, đa chất lượng M3U8, phụ đề song song VI/EN, tối ưu Android TV 7 RAM 1GB)"
     authors = listOf("silentmist3590")
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
