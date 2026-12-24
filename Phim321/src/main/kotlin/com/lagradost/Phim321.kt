@@ -44,7 +44,7 @@ class Phim321Plugin : Plugin() {
  * Phase 4b : free streaming APIs qua WebView intercept (nếu 4a fail)
  */
 class Phim321Provider : MainAPI() {
-    override var mainUrl = "https://321movies.xyz"
+    override var mainUrl = "https://321movies.pro"
     override var name = "321Phim"
     override val hasMainPage = true
     override var lang = "vi"
