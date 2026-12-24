@@ -1,4 +1,4 @@
-version = 12
+version = 13
 
 cloudstream {
     description = "321Movies provider: TMDB home rows, updated player route, HLS/DASH/MP4 detection"
