@@ -892,8 +892,20 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
                     if (file.startsWith("http")) subtitleCallback(SubtitleFile(label, file))
                 }
             }
-            runCatching { fetchSubtitlesFromOpenSubtitles(ref.id, subtitleCallback) }
-            runCatching { fetchSubtitlesFromSubDL(ref.id, subtitleCallback) }
+            val extraSubtitles = mutableListOf<SubtitleFile>()
+            runCatching { fetchSubtitlesFromOpenSubtitles(ref.id) { extraSubtitles.add(it) } }
+            if (extraSubtitles.count { isVietnameseSubtitle(it.lang) } < 2) {
+                runCatching { fetchSubtitlesFromOpenSubtitlesV1(ref) { extraSubtitles.add(it) } }
+                runCatching { fetchSubtitlesFromSubDL(ref) { extraSubtitles.add(it) } }
+                runCatching { fetchSubtitlesFromWyzie(ref) { extraSubtitles.add(it) } }
+            }
+            val vietnamese = extraSubtitles.filter { isVietnameseSubtitle(it.lang) }
+                .distinctBy { it.url }.take(2)
+            val english = extraSubtitles.filter { isEnglishSubtitle(it.lang) }
+                .distinctBy { it.url }.take(2)
+            val selected = if (vietnamese.isNotEmpty()) vietnamese else english
+            selected.forEach(subtitleCallback)
+            recordStage("SUBTITLES", "server=${tracks?.length() ?: 0}; external=${selected.size}")
 
             val seen = HashSet<String>()
             val cands = mutableListOf<Cand>()
@@ -1144,6 +1156,18 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
             "vtt", "webvtt" -> "vtt"; "ass" -> "ass"; "ssa" -> "ssa"; else -> "srt"
         }
         return "$url#file.$ext"
+    }
+
+    private fun isVietnameseSubtitle(label: String): Boolean {
+        val value = label.lowercase()
+        return value == "vi" || value == "vie" || value.startsWith("vi-") ||
+            value.contains("tiếng việt") || value.contains("vietnam")
+    }
+
+    private fun isEnglishSubtitle(label: String): Boolean {
+        val value = label.lowercase()
+        return value == "en" || value == "eng" || value.startsWith("en-") ||
+            value.contains("english") || value.contains("tiếng anh")
     }
 
     private suspend fun fetchSubtitlesFromOpenSubtitles(tmdbId: String, callback: (SubtitleFile) -> Unit) {
