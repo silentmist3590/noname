@@ -288,7 +288,7 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
         val total = res?.optInt("total_pages", 1) ?: 1
         val hasNext = page < total && page < 20
         recordStage("HOME", "section=${request.name}; path=$path; page=$page; items=${items.size}; hasNext=$hasNext")
-        copyLog(diagnosticSnapshot(), showToast = false)
+        copyLog(diagnosticSnapshot(), showToast = items.isEmpty())
         return newHomePageResponse(request.name, items, hasNext = hasNext)
     }
 
