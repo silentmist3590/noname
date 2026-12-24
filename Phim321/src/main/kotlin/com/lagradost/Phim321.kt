@@ -238,6 +238,7 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
         val total = res?.optInt("total_pages", 1) ?: 1
         val hasNext = page < total && page < 20
         recordStage("HOME", "section=${request.name}; path=$path; page=$page; items=${items.size}; hasNext=$hasNext")
+        copyLog(diagnosticSnapshot(), showToast = false)
         return newHomePageResponse(request.name, items, hasNext = hasNext)
     }
 
@@ -269,6 +270,8 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
         var d = tmdbGet(path, "vi-VN")
         if (d == null || d.optLong("id", 0L) == 0L) d = tmdbGet(path, "en-US") ?: return null
         if (d.optLong("id", 0L) == 0L) return null
+        recordStage("DETAIL", "type=${if (ref.tv) "tv" else "movie"}; id=${ref.id}; tmdbLoaded=true")
+        copyLog(diagnosticSnapshot(), showToast = false)
         val title = d.str("title") ?: d.str("name") ?: d.str("original_title") ?: return null
         val kind = if (ref.tv) "tv" else "movie"
         val pageUrl = "$mainUrl/$kind/${d.optLong("id")}"
@@ -1369,7 +1372,7 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
         }
     }
 
-    private fun copyLog(text: String) {
+    private fun copyLog(text: String, showToast: Boolean = true) {
         runCatching {
             val safeText = text
                 .replace(Regex("(?i)([?&](?:api_key|apikey|token|key|auth|signature|passphrase|password)=)[^&\\s]+")) {
@@ -1383,8 +1386,10 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
                 runCatching {
                     val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("321Phim log", safeText.take(60000)))
-                    android.widget.Toast.makeText(act, "Đã chép log 321Phim vào clipboard",
-                        android.widget.Toast.LENGTH_SHORT).show()
+                    if (showToast) {
+                        android.widget.Toast.makeText(act, "Đã chép log 321Phim vào clipboard",
+                            android.widget.Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
