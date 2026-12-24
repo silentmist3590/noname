@@ -689,20 +689,21 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
                 .firstOrNull { lines[it].isNotBlank() && !lines[it].startsWith("#") }
             if (next != null) return lines[next]
         }
-        return Regex("""(?i)#EXT-X-I-FRAME-STREAM-INF:[^\r\n]*URI="([^"]+)"""")
+        return Regex("(?i)#EXT-X-I-FRAME-STREAM-INF:[^\\r\\n]*URI=\"([^\"]+)\"")
             .find(playlist)?.groupValues?.getOrNull(1)
     }
 
     private fun firstHlsSegment(playlist: String): String? {
-        val mapUri = Regex("""(?i)#EXT-X-MAP:[^\r\n]*URI="([^"]+)"""")
-            .find(playlist)?.groupValues?.getOrNull(1)
-        if (!mapUri.isNullOrBlank()) return mapUri
-
         val lines = playlist.removePrefix("\uFEFF").lineSequence().map { it.trim() }.toList()
         lines.firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.let { return it }
 
         // Low-latency HLS may publish PART URIs before a complete segment URI.
-        return Regex("""(?i)#EXT-X-PART:[^\r\n]*URI="([^"]+)"""")
+        val partUri = Regex("(?i)#EXT-X-PART:[^\\r\\n]*URI=\"([^\"]+)\"")
+            .find(playlist)?.groupValues?.getOrNull(1)
+        if (!partUri.isNullOrBlank()) return partUri
+
+        // Empty/live playlists may contain only an initialization map so far.
+        return Regex("(?i)#EXT-X-MAP:[^\\r\\n]*URI=\"([^\"]+)\"")
             .find(playlist)?.groupValues?.getOrNull(1)
     }
 
@@ -1172,14 +1173,13 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
                             "User-Agent" to ua, "Referer" to "https://$host/", "Accept" to "*/*"
                         )
                         if (cookie.isNotBlank()) hs["Cookie"] = cookie
-                        val mediaType = when {
-                            mediaUrl.contains(".mpd", true) -> ExtractorLinkType.DASH
-                            mediaUrl.contains(".m3u8", true) -> ExtractorLinkType.M3U8
-                            else -> ExtractorLinkType.VIDEO
+                        val checked = chain(probeClient, mediaUrl, hs)
+                        log.append("  [player-webview] ${checked.state} (${checked.note.take(100)})\\n")
+                        if (checked.state == "ok") {
+                            val mediaType = checked.linkType ?: ExtractorLinkType.VIDEO
+                            ok.add(Cand(mediaUrl, "321Movies Player", "Player (WebView)", mediaType.name, 0)
+                                to checked.copy(url = mediaUrl, headers = hs))
                         }
-                        ok.add(Cand(mediaUrl, "321Movies Player", "Player (WebView)", mediaType.name, 0)
-                            to Verdict("ok", mediaType == ExtractorLinkType.M3U8, hs,
-                                "player-intercept", mediaUrl, mediaType))
                     }
                 }
 
@@ -1245,9 +1245,12 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
                                     "Accept" to "*/*"
                                 )
                                 if (cookie.isNotBlank()) hs["Cookie"] = cookie
-                                ok.add(Cand(m3u8, label, "$label (WebView)", "hls", 5)
-                                    to Verdict("ok", true, hs, "free-webview", m3u8))
-                                log.append("  [webview-free] $label OK: ${m3u8.take(100)}\n")
+                                val checked = chain(probeClient, m3u8, hs)
+                                log.append("  [webview-free] $label -> ${checked.state} (${checked.note.take(80)})\\n")
+                                if (checked.state == "ok") {
+                                    ok.add(Cand(m3u8, label, "$label (WebView)", "hls", 5)
+                                        to checked.copy(url = m3u8, headers = hs))
+                                }
                             }
                         }
                     }
