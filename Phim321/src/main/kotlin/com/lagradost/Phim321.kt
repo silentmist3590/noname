@@ -33,10 +33,10 @@ import java.util.concurrent.TimeUnit
 
 private const val DEBUG = true
 private const val PHIM321_PREFS = "Phim321SubtitleSettings"
-private const val KEY_OPENSUB = "opensubtitles_api_key"
-private const val KEY_TMDB = "tmdb_read_access_token"
-private const val KEY_SUBDL = "subdl_api_key"
-private const val KEY_WYZIE = "wyzie_api_key"
+private const val KEY_OPENSUB = "OHFlEutMFovpvfcNEgdZ34pPIB2IptP6"
+private const val KEY_TMDB = "c3d997893bf55c01f39f821b53781547"
+private const val KEY_SUBDL = "xHeOWlCfS9o4EKmK7OwbeOBIhfbIHr2Y"
+private const val KEY_WYZIE = "wyzie-nqcqvfbyn1usfhn97uzkidw4rzqmvxwh"
 
 @CloudstreamPlugin
 class Phim321Plugin : Plugin() {
