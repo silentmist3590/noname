@@ -1,7 +1,7 @@
 version = 11
 
 cloudstream {
-    description = "Phim lẻ và phim bộ từ 321movies.pro (TMDB shelves, player route fallback, HLS/DASH/MP4 detection)"
+    description = "321Movies provider: TMDB home rows, updated player route, HLS/DASH/MP4 detection"
     authors = listOf("silentmist3590")
     status = 1
     tvTypes = listOf("Movie", "TvSeries")
