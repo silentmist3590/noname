@@ -873,7 +873,7 @@ private object Movies321Dns {
  * - Dùng SubtitleFile(label, url) tương thích 100% CloudStream 4.5.2, timeout 45s + DoH 1.1.1.1 + 3 luồng cho TV Android 7 RAM 1GB.
  */
 class Movies321Provider : MainAPI() {
-    override var mainUrl = "https://321movies.xyz"
+    override var mainUrl = "https://321movies.pro"
     override var name = "321Movies"
     override val hasMainPage = true
     override var lang = "en"
