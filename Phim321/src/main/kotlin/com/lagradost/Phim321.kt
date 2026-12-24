@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit
 private const val DEBUG = true
 private const val PHIM321_PREFS = "Phim321SubtitleSettings"
 private const val KEY_OPENSUB = "opensubtitles_api_key"
+private const val KEY_TMDB = "tmdb_read_access_token"
 private const val KEY_SUBDL = "subdl_api_key"
 private const val KEY_WYZIE = "wyzie_api_key"
 
@@ -80,6 +81,7 @@ class Phim321Plugin : Plugin() {
         val openSub = addKeyField("OpenSubtitles API key", KEY_OPENSUB)
         val subDl = addKeyField("SubDL API key", KEY_SUBDL)
         val wyzie = addKeyField("Wyzie Subs API key", KEY_WYZIE)
+        val tmdb = addKeyField("TMDB Read Access Token", KEY_TMDB)
         val scroll = ScrollView(context).apply { addView(root) }
 
         AlertDialog.Builder(context)
@@ -90,10 +92,11 @@ class Phim321Plugin : Plugin() {
                     .putString(KEY_OPENSUB, openSub.text.toString().trim())
                     .putString(KEY_SUBDL, subDl.text.toString().trim())
                     .putString(KEY_WYZIE, wyzie.text.toString().trim())
+                    .putString(KEY_TMDB, tmdb.text.toString().trim())
                     .apply()
             }
             .setNeutralButton("Xóa key") { _, _ ->
-                prefs.edit().remove(KEY_OPENSUB).remove(KEY_SUBDL).remove(KEY_WYZIE).apply()
+                prefs.edit().remove(KEY_OPENSUB).remove(KEY_SUBDL).remove(KEY_WYZIE).remove(KEY_TMDB).apply()
             }
             .setNegativeButton("Đóng", null)
             .show()
@@ -118,7 +121,6 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     private val img = "https://image.tmdb.org/t/p/"
-    private val tmdbToken = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJiYmYxODFkOTRiMzk2MTg1ZDBhYmQ5NzA5M2ZkNDhlMCIsIm5iZiI6MTY5MjUzNzk2MS45MTgwMDAyLCJzdWIiOiI2NGUyMTQ2OTM3MTA5NzAxMWM1NDk3YjgiLCJzY29wZXMiOlsiYXBpX3JlYWQiXSwidmVyc2lvbiI6MX0.t4GsujVl9LceOrnPmx-WDdncTSAx60QBLAoaiuTCvXI"
     private val playerKey = "j7wYkYhVgQn5x2L6k2M8hVQfD4zN3bP1aR7uT0cXyE6dZX4sWAd87JKMN8HHGG654GVCFRLMNBOPUY7LK"
     private val ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     private val preferred = listOf(
@@ -166,8 +168,10 @@ class Phim321Provider(private val pluginContext: Context) : MainAPI() {
     private var tmdbPrefer = 0
 
     private suspend fun tmdbGet(path: String, langCode: String = "vi-VN"): JSONObject? {
+        val token = subtitleSetting(KEY_TMDB)
+        if (token.isBlank()) return null
         val sep = if (path.contains("?")) "&" else "?"
-        val headers = mapOf("Authorization" to "Bearer $tmdbToken", "Accept" to "application/json")
+        val headers = mapOf("Authorization" to "Bearer $token", "Accept" to "application/json")
         for (round in 0 until 2) {
             for (k in tmdbHosts.indices) {
                 val hi = (tmdbPrefer + k) % tmdbHosts.size
